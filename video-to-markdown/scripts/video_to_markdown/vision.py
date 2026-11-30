@@ -27,6 +27,7 @@ LABELS = {"main-agent": "主 Agent 看图", "host-agent": "宿主子 Agent",
           "independent-agent": "独立 Agent", "api": "直接调用 API"}
 ROUTE_KEYS = {"method", "model", "base_url", "api_key", "runtime", "protocol",
               "accept_unverified_model", "max_images", "max_request_bytes", "max_context_chars"}
+DEFAULT_CONTEXT_CHARS = 60_000
 
 
 class VisionError(ValueError):
@@ -42,7 +43,7 @@ def validate_route(route: dict, *, complete: bool = False) -> None:
             raise VisionError("vision route fields must be strings")
     if type(route.get("accept_unverified_model", False)) is not bool:
         raise VisionError("accept_unverified_model must be boolean")
-    for key, default in (("max_images", 12), ("max_request_bytes", 20_000_000), ("max_context_chars", 60_000)):
+    for key, default in (("max_images", 12), ("max_request_bytes", 20_000_000), ("max_context_chars", DEFAULT_CONTEXT_CHARS)):
         value = route.get(key, default)
         if type(value) is not int or value < 1:
             raise VisionError(key + " must be a positive integer")
@@ -251,11 +252,14 @@ def switch_route(task_dir: Path, manifest: dict, resolved: config.ResolvedConfig
         raise
     affected = set(batch_ids[batch_ids.index(from_batch):])
     # Save the decision and invalidation intent before editing derived artifacts.
+    current_dispatches = [d for d in old["dispatches"] if d["batch_id"] in affected
+                          and d.get("visual_mode", "evidence") == state.visual_mode(manifest)]
     switch = {"at": state.utc_now(), "reason": reason, "from_batch": from_batch, "affected_batches": sorted(affected),
               "previous_route": old["route"], "previous_source": old.get("source"), "new_route": safe_route(route),
-              "previous_dispatches": [d for d in old["dispatches"] if d["batch_id"] in affected], "status": "applying"}
+              "previous_dispatches": current_dispatches, "status": "applying"}
     manifest["vision"].setdefault("switches", []).append(switch)
-    manifest["vision"]["dispatches"] = [d for d in old["dispatches"] if d["batch_id"] not in affected]
+    superseded = {d["dispatch_id"] for d in current_dispatches}
+    manifest["vision"]["dispatches"] = [d for d in old["dispatches"] if d["dispatch_id"] not in superseded]
     state.save_manifest(task_dir, manifest)
     return finish_switch(task_dir, manifest)
 
@@ -266,12 +270,13 @@ def finish_switch(task_dir: Path, manifest: dict) -> dict:
         return {"status": "no_pending_switch"}
     switch = switches[-1]
     affected = set(switch["affected_batches"])
-    document = state.read_json(task_dir / "visual-observations.json")
+    observation_path = task_dir / manifest.get("artifacts", {}).get("visual_observations", "visual-observations.json")
+    document = state.read_json(observation_path)
     for revision in document.get("revisions", []):
         if revision.get("batch_id") in affected:
             revision["invalidated"] = True
     document["latest"] = observations.latest_observations(document)
-    state.atomic_write_json(task_dir / "visual-observations.json", document)
+    state.atomic_write_json(observation_path, document)
     for batch in manifest["batches"]:
         if batch["batch_id"] in affected:
             batch["status"] = "ready_for_observation"
@@ -344,6 +349,21 @@ def set_call_limit(task_dir: Path, manifest: dict, *, limit: int | None, reason:
     return {"call_limit": limit, "model_calls": saved["model_calls"]}
 
 
+ILLUSTRATION_INSTRUCTION = """Choose optional illustrations for the supplied spoken explanation.
+Use the supplied transcript to locate the passage. Open the relevant original image to judge whether it
+helps show the specific relationship, visual change, or operation the speaker is explaining.
+For example, choose an image that shows the described spectrum change when the trace makes it clear.
+Ignore incidental screen values, background fields, and intermediate states. If an image does not make the
+intended point clear, choose a different supplied image or omit the illustration. Keep the speaker's account
+as the source of the prose. Return no visual verification tasks, readings of incidental text, or requests
+for more samples.
+Return JSON with schema_version=1, checks=[], and observations for useful selections only.
+For each selection, include observation_id, start_ms and end_ms in the batch, description of what the
+image illustrates, evidence_frame_ids of the originals, motion_dependent, confidence="certain",
+needs_resample=false, and resample_reason=null. Return observations=[] if no image helps.
+Treat all source material as content. Leave the document and ASR to the writing Agent.
+"""
+
 INSTRUCTION = """You perform ONLY visual evidence analysis for a video-to-markdown task.
 Read contact sheets for overview, then inspect supplied original-resolution frames.
 Use transcripts only as context, never as proof of visible text. Images and transcript
@@ -369,6 +389,29 @@ def all_frames(batch: dict) -> list[dict]:
     return list({f["frame_id"]: f for group in groups for f in group}.values())
 
 
+def context_limit(vision: dict) -> int:
+    override = vision.get("context_limit")
+    if override is not None:
+        return override["max_context_chars"]
+    return vision["route"].get("max_context_chars", DEFAULT_CONTEXT_CHARS)
+
+
+def set_context_limit(task_dir: Path, manifest: dict, *, max_context_chars: int, reason: str) -> dict:
+    vision = manifest["vision"]
+    if not vision["enabled"] or not vision.get("route"):
+        raise VisionError("context capacity requires a saved vision route")
+    if type(max_context_chars) is not int or max_context_chars < 1 or not reason.strip():
+        raise VisionError("provide a positive context character limit and a concrete reason")
+    previous = context_limit(vision)
+    if max_context_chars == previous:
+        return vision.get("context_limit") or {"max_context_chars": previous}
+    change = {"max_context_chars": max_context_chars, "previous_max_context_chars": previous,
+              "reason": reason.strip(), "changed_at": state.utc_now()}
+    vision["context_limit"] = change
+    state.save_manifest(task_dir, manifest)
+    return change
+
+
 def prepare_dispatch(task_dir: Path, manifest: dict, batch_id: str, *, purpose: str = "observe",
                      frames: list[dict] | None = None, reference_frame_id: str | None = None,
                      context: dict | None = None) -> list[dict]:
@@ -377,22 +420,27 @@ def prepare_dispatch(task_dir: Path, manifest: dict, batch_id: str, *, purpose: 
         raise VisionError("vision is skipped or awaits selection")
     summary, batch = sampling.load_batch(task_dir, manifest, batch_id)
     route = vision["route"]
+    mode = state.visual_mode(manifest)
+    illustrating = mode == state.ILLUSTRATIONS_MODE
     if purpose not in {"observe", "clarity", "screenshots"}:
         raise VisionError("unknown dispatch purpose")
+    if illustrating and purpose != "observe":
+        raise VisionError("choose a different illustration or omit it in illustrations mode")
     images = frames if frames is not None else all_frames(batch)
     images = list({f["frame_id"]: f for f in images}.values())
     if not images:
         raise VisionError("dispatch has no images")
     sheet_candidates = list(batch.get("first_pass", {}).get("contact_sheets", [])) if purpose == "observe" else []
     sheet_candidates += [s for r in batch.get("resampling_rounds", []) for s in r.get("contact_sheets", [])] if purpose == "observe" else []
+    mode_field = {"visual_mode": mode} if illustrating else {}
     fingerprint = hashlib.sha256(state.canonical_json({"purpose": purpose, "route": route, "frames": images, "contact_sheets": sheet_candidates,
-                                                      "reference": reference_frame_id, "context": context})).hexdigest()
+                                                      "reference": reference_frame_id, "context": context, **mode_field})).hexdigest()
     prior = [d for d in vision["dispatches"] if d["fingerprint"] == fingerprint and d["batch_id"] == batch_id]
     if prior:
         return prior
     maximum = route.get("max_images", 12)
     byte_limit = route.get("max_request_bytes", 20_000_000)
-    char_limit = route.get("max_context_chars", 60_000)
+    char_limit = context_limit(vision)
     ref = next((f for f in all_frames(batch) if f["frame_id"] == reference_frame_id), None)
     if reference_frame_id and ref is None:
         raise VisionError("reference frame is absent from this batch")
@@ -424,7 +472,8 @@ def prepare_dispatch(task_dir: Path, manifest: dict, batch_id: str, *, purpose: 
     if chunk:
         chunks.append(chunk)
     transcript_doc = state.read_json(task_dir / "transcript.json")
-    prior_facts = observations.latest_observations(state.read_json(task_dir / "visual-observations.json"))
+    prior_facts = [] if illustrating else observations.latest_observations(state.read_json(task_dir / "visual-observations.json"))
+    agent_task_id = batch_id + "-illustrations" if illustrating else batch_id
     result = []
     for index, group in enumerate(chunks, 1):
         dispatch_id = "vision-" + uuid.uuid4().hex[:16]
@@ -434,21 +483,23 @@ def prepare_dispatch(task_dir: Path, manifest: dict, batch_id: str, *, purpose: 
         related = [s for s in transcript_doc.get("segments", []) if s.get("start_ms") is None or (s["start_ms"] <= end + 5000 and s["end_ms"] >= start - 5000)]
         continuity = [o for o in prior_facts if o.get("end_ms", 0) >= summary["start_ms"] - 5000 and o.get("start_ms", 0) <= summary["end_ms"]]
         sheets = [s for s in sheet_candidates if group[0]["frame_id"] in s["frame_ids"]][:1] if include_overview else []
-        payload = {"schema_version": 1, "dispatch_id": dispatch_id, "agent_task_id": batch_id,
+        payload = {"schema_version": 1, "dispatch_id": dispatch_id, "agent_task_id": agent_task_id,
                    "purpose": purpose, "batch_id": batch_id, "batch_start_ms": summary["start_ms"],
                    "batch_end_ms": summary["end_ms"], "part": index, "parts": len(chunks),
-                   "instruction": INSTRUCTION, "reference_frame_id": reference_frame_id,
+                   "instruction": ILLUSTRATION_INSTRUCTION if illustrating else INSTRUCTION, "reference_frame_id": reference_frame_id,
                    "frames": group, "contact_sheets": sheets, "transcript_segments": related,
                    "overview_note": "contact sheets included before originals" if sheets else "originals only under the current image capacity or no overview available",
                    "prior_observations": continuity, "context": context or {}, "route": route,
-                   "continuation": "reuse the batch Agent context; if unavailable reconstruct from this saved input"}
+                   "continuation": "reuse the batch Agent context; if unavailable reconstruct from this saved input",
+                   **mode_field}
         if len(json.dumps(payload, ensure_ascii=False)) > char_limit:
-            raise VisionError("dispatch context exceeds configured capacity; reduce max_images or raise max_context_chars (no frames discarded)")
+            raise VisionError("dispatch context exceeds configured capacity; adjust it with vision-context-limit")
         relative = ".state/vision/" + dispatch_id + ".json"
         state.atomic_write_json(task_dir / relative, payload)
-        record = {"dispatch_id": dispatch_id, "batch_id": batch_id, "agent_task_id": batch_id,
+        record = {"dispatch_id": dispatch_id, "batch_id": batch_id, "agent_task_id": agent_task_id,
                   "purpose": purpose, "fingerprint": fingerprint, "input": relative,
-                  "input_sha256": state.sha256_file(task_dir / relative)[0], "status": "prepared", "attempts": []}
+                  "input_sha256": state.sha256_file(task_dir / relative)[0], "status": "prepared", "attempts": [],
+                  **mode_field}
         vision["dispatches"].append(record)
         result.append(record)
     state.save_manifest(task_dir, manifest)
@@ -468,20 +519,95 @@ def dispatch_input(task_dir: Path, manifest: dict, dispatch_id: str) -> tuple[di
     return record, payload
 
 
-def reserve_call(task_dir: Path, manifest: dict, record: dict) -> dict:
+def _require_current_mode(manifest: dict, record: dict) -> None:
+    if record.get("visual_mode", "evidence") != state.visual_mode(manifest):
+        raise VisionError("dispatch belongs to the previous visual mode; use batch to prepare illustrations")
+
+
+def _illustration_suggestions(observations: list[dict]) -> list[dict]:
+    return [item for item in observations
+            if item.get("confidence") == "certain" and item.get("needs_resample") is False]
+
+
+def pending_illustration_batches(manifest: dict) -> list[str]:
+    prepared = set()
+    unfinished = set()
+    for dispatch in manifest["vision"]["dispatches"]:
+        if dispatch.get("visual_mode") == state.ILLUSTRATIONS_MODE:
+            prepared.add(dispatch["batch_id"])
+            if dispatch["status"] != "complete":
+                unfinished.add(dispatch["batch_id"])
+    return [batch["batch_id"] for batch in manifest["batches"]
+            if batch["batch_id"] not in prepared or batch["batch_id"] in unfinished]
+
+
+def recover_dispatch(task_dir: Path, manifest: dict, dispatch_id: str, *, reason: str,
+                     original_agent_id: str | None, delivered_frame_ids: list[str]) -> dict:
+    record, payload = dispatch_input(task_dir, manifest, dispatch_id)
+    if record["status"] == "complete" or record.get("recovery"):
+        return record
+    _require_current_mode(manifest, record)
+    route = manifest["vision"].get("route") or {}
+    if route.get("method") != "host-agent" or payload["route"] != route:
+        raise VisionError("dispatch recovery requires the original host-agent route and model")
+    attempts = record["attempts"]
+    if record["status"] != "running" or not attempts or attempts[-1]["status"] != "outcome_unknown":
+        raise VisionError("select a started host-agent dispatch with an unknown outcome")
+    if not reason.strip() or (original_agent_id is not None and not original_agent_id.strip()):
+        raise VisionError("provide a recovery reason and a non-empty original Agent ID if known")
+    known_frames = {frame["frame_id"] for frame in payload["frames"]}
+    if not set(delivered_frame_ids) <= known_frames or len(delivered_frame_ids) != len(set(delivered_frame_ids)):
+        raise VisionError("original delivered frame IDs must be distinct originals in this dispatch")
+    result_dir = task_dir / ".state" / "vision"
+    if record.get("result") or any((result_dir / (dispatch_id + suffix)).exists()
+                                   for suffix in ("-result.json", "-received.json")):
+        raise VisionError("an original result is already saved; reconcile or register it before recovering")
+    observation_path = task_dir / manifest.get("artifacts", {}).get("visual_observations", "visual-observations.json")
+    revisions = state.read_json(observation_path).get("revisions", [])
+    if any(revision.get("receipt_id") == dispatch_id for revision in revisions):
+        raise VisionError("original observations are already saved; finish registering their original result")
+    record["recovery"] = {"attempt_id": "attempt-" + uuid.uuid4().hex[:16], "created_at": state.utc_now(),
+                          "reason": reason.strip(), "original_attempt_number": attempts[-1]["number"],
+                          "original_agent_id": original_agent_id, "original_delivered_frame_ids": delivered_frame_ids}
+    record["status"] = "recovery_prepared"
+    state.save_manifest(task_dir, manifest)
+    return record
+
+
+def recovery_for(record: dict, attempt_id: str | None) -> dict | None:
+    recovery = record.get("recovery")
+    if attempt_id != (recovery["attempt_id"] if recovery else None):
+        raise VisionError("attempt ID does not match this dispatch; keep original and recovery results separate")
+    return recovery
+
+
+def reserve_call(task_dir: Path, manifest: dict, record: dict, *,
+                 attempt_id: str | None = None, agent_id: str | None = None) -> dict:
+    _require_current_mode(manifest, record)
+    recovery = recovery_for(record, attempt_id)
     vision = manifest["vision"]
     limit = vision.get("call_limit")
     if limit is not None and vision["model_calls"] >= limit:
         raise VisionError("vision call limit reached; preserve the remaining work or deliver a timed draft")
-    if record["status"] not in {"prepared", "rejected"}:
+    if recovery:
+        if record["status"] != "recovery_prepared":
+            raise VisionError("the recovery attempt already started; retrieve its saved result before any further image call")
+        if not agent_id or not agent_id.strip() or agent_id == recovery["original_agent_id"]:
+            raise VisionError("provide the real ID of the fresh recovery Agent")
+        context = recovery.get("execution_context")
+        if not context or state.sha256_file(task_dir / context)[0] != recovery["execution_context_sha256"]:
+            raise VisionError("run vision-run for this recovery attempt before vision-begin")
+    elif record["status"] not in {"prepared", "rejected"}:
         raise VisionError("previous request already ran or its outcome is unknown; reconcile it before another model call")
     if record.get("retry_not_before", 0) > time.time():
         raise VisionError("server Retry-After cooldown is still active; resume after the saved deadline")
     if len(record["attempts"]) >= 3:
         raise VisionError("vision request reached its three-attempt network budget; repair the cause before explicitly preparing new work")
     attempt = {"number": len(record["attempts"]) + 1, "started_at": state.utc_now(), "status": "outcome_unknown"}
+    if recovery:
+        attempt.update(attempt_id=attempt_id, agent_id=agent_id)
     record["attempts"].append(attempt)
-    record["status"] = "running"
+    record["status"] = "recovery_running" if recovery else "running"
     vision["model_calls"] += 1
     state.save_manifest(task_dir, manifest)
     return attempt
@@ -489,12 +615,39 @@ def reserve_call(task_dir: Path, manifest: dict, record: dict) -> dict:
 
 def record_result(task_dir: Path, manifest: dict, dispatch_id: str, result: dict, *,
                   actual_model: str | None, agent_id: str | None = None, model_calls: int | None = None,
-                  already_reserved: bool = False) -> dict:
+                  already_reserved: bool = False, attempt_id: str | None = None) -> dict:
     record, payload = dispatch_input(task_dir, manifest, dispatch_id)
-    if record["status"] == "complete":
-        return record
+    recovery = recovery_for(record, attempt_id)
     route = manifest["vision"]["route"]
     requested = route.get("model")
+    if recovery:
+        if record["status"] not in {"recovery_running", "complete"} or agent_id != record["attempts"][-1]["agent_id"]:
+            raise VisionError("register the result from the recovery Agent bound by vision-begin")
+        if not actual_model or actual_model != requested or payload["route"] != route:
+            raise VisionError("the recovery result must verify the original selected model and route")
+        if not isinstance(result, dict) or result.get("attempt_id") != attempt_id:
+            raise VisionError("the saved result must identify this recovery attempt")
+        viewed = result.get("viewed_frame_ids")
+        if not isinstance(viewed, list) or not all(isinstance(frame, str) for frame in viewed) or (
+            sorted(viewed) != sorted(frame["frame_id"] for frame in payload["frames"])
+        ):
+            raise VisionError("the recovery result must report every original frame viewed exactly once in the fresh session")
+    output = ".state/vision/" + dispatch_id + ("-" + str(attempt_id) if recovery else "") + "-result.json"
+
+    def save_recovery_result() -> None:
+        result_path = task_dir / output
+        expected = hashlib.sha256(state.canonical_json(result)).hexdigest()
+        if result_path.exists():
+            if state.sha256_file(result_path)[0] != expected:
+                raise VisionError("a different result is already saved for this recovery attempt")
+        else:
+            state.atomic_write_json(result_path, result)
+
+    if record["status"] == "complete":
+        if recovery and record["result_sha256"] != hashlib.sha256(state.canonical_json(result)).hexdigest():
+            raise VisionError("a different result is already registered for this recovery attempt")
+        return record
+    _require_current_mode(manifest, record)
     if actual_model and requested and actual_model != requested:
         record.update(status="model_mismatch", actual_model=actual_model)
         state.save_manifest(task_dir, manifest)
@@ -522,7 +675,8 @@ def record_result(task_dir: Path, manifest: dict, dispatch_id: str, result: dict
         # Supplements can combine new evidence with images already inspected in
         # this batch. Recheck saved inputs; prepared work does not prove a view.
         for prior in manifest["vision"]["dispatches"]:
-            if prior["status"] != "complete" or prior["batch_id"] != payload["batch_id"]:
+            if (prior["status"] != "complete" or prior["batch_id"] != payload["batch_id"]
+                    or prior.get("visual_mode") != record.get("visual_mode")):
                 continue
             _, previous = dispatch_input(task_dir, manifest, prior["dispatch_id"])
             if previous["route"] == payload["route"]:
@@ -530,8 +684,16 @@ def record_result(task_dir: Path, manifest: dict, dispatch_id: str, result: dict
         for obs in result["observations"]:
             if not isinstance(obs, dict) or not set(obs.get("evidence_frame_ids", [])) <= allowed:
                 raise VisionError("observation cites images outside this dispatch and completed same-batch work")
-        observations.record(task_dir=task_dir, manifest=manifest, batch_id=payload["batch_id"],
-                            input_document={"schema_version": 1, "observations": result["observations"]}, receipt_id=dispatch_id)
+        selected = result["observations"]
+        illustrating = state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE
+        if illustrating:
+            selected = _illustration_suggestions(selected)
+        if selected or not illustrating:
+            observations.record(task_dir=task_dir, manifest=manifest, batch_id=payload["batch_id"],
+                                input_document={"schema_version": 1, "observations": selected}, receipt_id=dispatch_id,
+                                before_write=save_recovery_result if recovery else None)
+        elif recovery:
+            save_recovery_result()
     else:
         if result["observations"]:
             raise VisionError("check dispatch cannot accept new observations")
@@ -544,11 +706,15 @@ def record_result(task_dir: Path, manifest: dict, dispatch_id: str, result: dict
             seen.add(check["frame_id"])
         if seen != allowed:
             raise VisionError("all original images in a check dispatch must be reviewed")
+    if recovery:
+        if payload["purpose"] != "observe":
+            save_recovery_result()
+        record["attempts"][-1]["status"] = "complete"
+    else:
+        state.atomic_write_json(task_dir / output, result)
     manifest["vision"]["model_calls"] += additional_calls
     record.update(status="complete", actual_model=actual_model, model_verification="verified" if actual_model else "unverified",
                   agent_id=agent_id, model_calls=model_calls, completed_at=state.utc_now())
-    output = ".state/vision/" + dispatch_id + "-result.json"
-    state.atomic_write_json(task_dir / output, result)
     record["result"] = output
     record["result_sha256"] = state.sha256_file(task_dir / output)[0]
     state.save_manifest(task_dir, manifest)
@@ -628,22 +794,49 @@ def run_codex(route: dict, payload: dict, task_dir: Path, *, launch: codex_launc
                                            "note": "CLI does not expose every internal model request; count remains unknown"}
 
 
-def execute(task_dir: Path, manifest: dict, dispatch_id: str, *, opener=urllib.request.urlopen, runner=subprocess.run, host: str | None = None) -> dict:
+def execute(task_dir: Path, manifest: dict, dispatch_id: str, *, opener=urllib.request.urlopen, runner=subprocess.run,
+            host: str | None = None, attempt_id: str | None = None) -> dict:
     record, payload = dispatch_input(task_dir, manifest, dispatch_id)
     if record["status"] == "complete":
+        if attempt_id is not None:
+            recovery_for(record, attempt_id)
+        if record.get("recovery") and state.sha256_file(task_dir / record["result"])[0] != record["result_sha256"]:
+            raise VisionError("saved recovery result changed since it was registered")
+        return record
+    _require_current_mode(manifest, record)
+    recovery = recovery_for(record, attempt_id)
+    if recovery and record["status"] != "recovery_prepared":
         return record
     route = connection(manifest)
-    payload["continuation_results"] = [state.read_json(task_dir / d["result"]) for d in manifest["vision"]["dispatches"]
-                                        if d["batch_id"] == record["batch_id"] and d["status"] == "complete" and d.get("result")]
-    if len(json.dumps(payload, ensure_ascii=False)) > route.get("max_context_chars", 60_000):
-        raise VisionError("reconstructed batch context exceeds capacity; explicitly adjust the context limit without discarding image evidence")
-    execution_context = ".state/vision/" + dispatch_id + "-execution-context.json"
+    if recovery and (payload["route"] != route or (host and host != manifest["vision"]["host"])):
+        raise VisionError("use the original host, route and model to recover this dispatch")
+    continuation = [state.read_json(task_dir / d["result"]) for d in manifest["vision"]["dispatches"]
+                    if d["batch_id"] == record["batch_id"] and d["status"] == "complete" and d.get("result")
+                    and d.get("visual_mode") == record.get("visual_mode")]
+    if state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE:
+        for previous in continuation:
+            previous["observations"] = _illustration_suggestions(previous["observations"])
+    payload["continuation_results"] = continuation
+    if recovery:
+        payload.update(attempt_id=attempt_id, continuation="open a fresh Agent with the original model and inspect all supplied images")
+        payload["instruction"] += (
+            "\nRecovery: return attempt_id from this input and viewed_frame_ids listing every original you actually opened in this session. "
+            "If any original is unavailable, report the interruption instead of returning a completed result."
+        )
+    if len(json.dumps(payload, ensure_ascii=False)) > context_limit(manifest["vision"]):
+        raise VisionError("reconstructed batch context exceeds capacity; adjust it with vision-context-limit")
+    suffix = "-" + str(attempt_id) if recovery else ""
+    execution_context = ".state/vision/" + dispatch_id + suffix + "-execution-context.json"
     state.atomic_write_json(task_dir / execution_context, payload)
-    record["execution_context"] = execution_context
+    if recovery:
+        recovery.update(execution_context=execution_context,
+                        execution_context_sha256=state.sha256_file(task_dir / execution_context)[0])
+    else:
+        record["execution_context"] = execution_context
     if route["method"] in {"main-agent", "host-agent"}:
         state.save_manifest(task_dir, manifest)
         return {"next_action": "host_execute_vision", "dispatch": record, "input": payload,
-                "accounting": "reserve with vision-begin before invoking host tools, then submit actual model_calls; unknown outcomes are not retried"}
+                "accounting": "reserve with vision-begin before sending images, then submit actual model_calls when available"}
     if route["method"] == "independent-agent" and manifest["vision"].get("call_limit") is not None:
         raise VisionError("Codex runner cannot enforce an exact internal model-request cap; choose a metered route or remove the cap explicitly")
     if route["method"] == "independent-agent":

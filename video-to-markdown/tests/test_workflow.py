@@ -156,7 +156,7 @@ def test_missing_private_state_has_an_actionable_error(tmp_path):
 def test_missing_subtitle_remains_the_input_after_resume(tmp_path, video):
     subtitle = tmp_path / "later.srt"
     run_workflow(tmp_path, "start", "--video", video, "--subtitle", subtitle, expected=1)
-    task_dir = next((tmp_path / "data" / "video-to-markdown").iterdir())
+    task_dir = next((tmp_path / "data" / "video-to-markdown").glob("*/manifest.json")).parent
     invalid = run_workflow(tmp_path, "validate", "--task-dir", task_dir, expected=1)
     assert invalid["complete"] is False
     subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nRecovered subtitles.\n", encoding="utf-8")
@@ -172,7 +172,7 @@ def test_missing_subtitle_remains_the_input_after_resume(tmp_path, video):
 def test_resume_rejects_changed_audio_before_using_a_transcription_service(tmp_path, video):
     without_credentials = {"AIHUB_API_KEY": "", "X_API_KEY": ""}
     run_workflow(tmp_path, "start", "--video", video, environment=without_credentials)
-    task_dir = next((tmp_path / "data" / "video-to-markdown").iterdir())
+    task_dir = next((tmp_path / "data" / "video-to-markdown").glob("*/manifest.json")).parent
     audio = task_dir / "source" / "audio-for-asr.mp3"
     with audio.open("ab") as output:
         output.write(b"changed-after-preparation")
@@ -210,7 +210,7 @@ def test_download_rejects_truncated_http_body_after_bounded_retries(tmp_path, vi
             expected=1, error="incomplete response body",
         )
     assert len(requests) == 3
-    task_dir = next((tmp_path / "data" / "video-to-markdown").iterdir())
+    task_dir = next((tmp_path / "data" / "video-to-markdown").glob("*/manifest.json")).parent
     assert not (task_dir / "source" / "video.mp4").exists()
     assert not (task_dir / "transcript.json").exists()
 

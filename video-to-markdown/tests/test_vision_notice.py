@@ -120,7 +120,7 @@ def test_start_and_resume_announce_even_while_waiting_for_transcription(tmp_path
                    "--vision-method", "main-agent", "--capabilities", caps, "--no-global-config")
     assert started["next_action"] == "wait_for_transcription" and started["receipt"] == "synthetic"
     assert started["vision_notice"]["method"] == "main-agent"
-    task = next((tmp_path / "data" / "video-to-markdown").iterdir())
+    task = next((tmp_path / "data" / "video-to-markdown").glob("*/manifest.json")).parent
     resumed = call(capsys, "resume", "--task-dir", task)
     assert resumed["next_action"] == "wait_for_transcription"
     assert resumed["vision_notice"] == started["vision_notice"]

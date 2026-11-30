@@ -21,6 +21,8 @@ def _print(value: object) -> None:
 
 def _print_task(value: dict, manifest: dict) -> None:
     notice = vision.public_notice(manifest)
+    if state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE:
+        value = {**value, "visual_mode": state.ILLUSTRATIONS_MODE}
     _print({**value, **({"vision_notice": notice} if notice else {})})
 
 
@@ -59,6 +61,8 @@ def _prepare_transcript(
         state.save_manifest(task_dir, manifest)
         return None
     if not any(s.get("codec_type") == "audio" for s in manifest.get("source", {}).get("streams", [])):
+        if state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE:
+            raise WorkflowError("illustrations mode requires spoken content from audio or supplied timed subtitles")
         if not manifest["vision"]["enabled"]:
             raise WorkflowError("no usable subtitles or audio track, and visuals were explicitly skipped; no source content is available")
         transcript.write_transcript(task_dir, {"schema_version": 1, "source": {"kind": "no_audio"}, "language": language, "segments": []})
@@ -161,6 +165,8 @@ def command_start(args) -> int:
     )
     manifest["delivery"] = delivery.initialize(args.video, name, copy_directory)
     manifest["settings"]["host"] = args.host or "codex"
+    if args.visual_mode == state.ILLUSTRATIONS_MODE:
+        manifest["vision"]["mode"] = args.visual_mode
     if args.skip_visuals:
         manifest["vision"].update(enabled=False, status="skipped", reason=args.skip_visuals, content_source="subtitles_or_audio")
     if args.subtitle:
@@ -244,6 +250,23 @@ def command_resume(args) -> int:
     if pending_vision:
         _print_task(pending_vision, manifest)
         return 0
+    if state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE and (
+        manifest.get("illustrations_reopened") or manifest.get("completed_once") or manifest.get("draft_delivered_once")
+    ):
+        validation = review.validate_task(task_dir, manifest, allow_draft=True)
+        ready = validation["complete"] or validation["draft_ready"]
+        copied = ready and delivery.copy_is_current(task_dir, manifest)
+        if copied:
+            manifest["stage"] = "complete" if validation["complete"] else "draft_delivered"
+            state.save_manifest(task_dir, manifest)
+        artifacts = manifest["artifacts"]
+        _print_task({"task_dir": str(task_dir), "task_id": manifest["task_id"], "stage": manifest["stage"],
+                     "next_action": manifest["stage"] if copied else "finalize" if ready else "repair_artifacts",
+                     "document": str(task_dir / artifacts["document"]),
+                     "review_report": str(task_dir / artifacts["review_report"]),
+                     "copy_directory": manifest["delivery"]["copy_directory"],
+                     "validation": validation}, manifest)
+        return 0 if ready else 1
     if manifest.get("draft_delivered_once"):
         validation = review.validate_task(task_dir, manifest, allow_draft=True)
         manifest["stage"] = "draft_delivered" if validation.get("draft_ready") and delivery.copy_is_current(task_dir, manifest) else "draft_validated" if validation.get("draft_ready") else manifest["stage"]
@@ -290,12 +313,15 @@ def command_resume(args) -> int:
         for item in manifest.get("batches") or []
         if item.get("status") in {"ready_for_observation", "needs_resample"}
     ]
+    illustrating = state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE
+    if illustrating:
+        pending = vision.pending_illustration_batches(manifest)
     _print_task(
         {
             "task_dir": str(task_dir),
             "stage": manifest["stage"],
             "document": str(task_dir / manifest["artifacts"]["document"]),
-            "next_action": "write_document" if not manifest["vision"]["enabled"] else "inspect_batch" if pending else "adaptive_review",
+            "next_action": "inspect_batch" if pending else "write_document" if illustrating or not manifest["vision"]["enabled"] else "adaptive_review",
             "next_batch_id": pending[0] if pending else None,
             "asr_task_id": manifest.get("asr", {}).get("task_id"),
             **asr.public_status(private),
@@ -306,7 +332,15 @@ def command_resume(args) -> int:
 
 def command_batch(args) -> int:
     task_dir, manifest, _ = state.load_task(args.task_dir)
-    summary, batch_state = sampling.load_batch(task_dir, manifest, args.batch_id)
+    illustrating = state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE
+    batch_id = args.batch_id
+    if illustrating and batch_id is None:
+        pending = vision.pending_illustration_batches(manifest)
+        if not pending:
+            _print({"visual_mode": state.ILLUSTRATIONS_MODE, "dispatches": [], "next_action": "write_document"})
+            return 0
+        batch_id = pending[0]
+    summary, batch_state = sampling.load_batch(task_dir, manifest, batch_id)
     transcript_doc = state.read_json(task_dir / "transcript.json")
     relevant = []
     for segment in transcript_doc.get("segments") or []:
@@ -322,7 +356,9 @@ def command_batch(args) -> int:
             "batch": batch_state,
             "transcript_segments": relevant,
             "dispatches": vision.prepare_dispatch(task_dir, manifest, summary["batch_id"]),
-            "next_action": "execute each saved vision dispatch with the selected method; reuse one Agent context for this batch",
+            "next_action": ("execute illustration selection through vision-run, or write the narrated document"
+                            if illustrating else "execute each saved vision dispatch with the selected method; reuse one Agent context for this batch"),
+            **({"visual_mode": state.ILLUSTRATIONS_MODE} if illustrating else {}),
         }
     )
     return 0
@@ -330,6 +366,8 @@ def command_batch(args) -> int:
 
 def command_resample(args) -> int:
     task_dir, manifest, _ = state.load_task(args.task_dir)
+    if state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE:
+        raise WorkflowError("choose a different illustration or omit it in illustrations mode")
     resolved = _resolved_from_manifest(manifest, use_home=False)
     source_path = media.verify_source(manifest["source"])
     result = sampling.resample(
@@ -354,6 +392,9 @@ def command_adaptive_review(args) -> int:
     task_dir, manifest, _ = state.load_task(args.task_dir)
     if not args.reason.strip():
         raise WorkflowError("adaptive review reason is required")
+    if state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE:
+        _print({"visual_mode": state.ILLUSTRATIONS_MODE, "next_action": "write_document"})
+        return 0
     if not manifest["vision"]["enabled"]:
         raise WorkflowError("visual review is skipped for this task; write the subtitle/audio coverage report directly")
     unresolved = [
@@ -408,6 +449,14 @@ def command_finalize(args) -> int:
     return 0
 
 
+def command_illustrations_reopen(args) -> int:
+    task_dir, manifest, _ = state.load_task(args.task_dir)
+    result = delivery.reopen_illustrations(task_dir, manifest, document=Path(args.document).expanduser().resolve(),
+                                          report_path=Path(args.review_report).expanduser().resolve(), reason=args.reason)
+    _print({**result, "visual_mode": state.ILLUSTRATIONS_MODE})
+    return 0
+
+
 def command_vision(args) -> int:
     if args.command == "vision-options":
         _print(vision.options(vision.capabilities(args.capabilities, host=args.host or "codex"), use_home=args.use_local_key))
@@ -416,6 +465,12 @@ def command_vision(args) -> int:
         _print(vision.model_catalog(state.read_json(Path(args.vision_config).resolve())))
         return 0
     task_dir, manifest, _ = state.load_task(args.task_dir)
+    if state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE:
+        if args.command == "screenshot-review":
+            _print({"visual_mode": state.ILLUSTRATIONS_MODE, "dispatches": [], "next_action": "validate"})
+            return 0
+        if args.command in {"clarity-search", "clarity-apply", "vision-extend"}:
+            raise WorkflowError("choose a different illustration or omit it in illustrations mode")
     if args.command == "vision-switch":
         resolved = _resolved_from_manifest(manifest, use_home=manifest["settings"].get("use_home", False))
         host = args.host or manifest["vision"].get("host", "codex")
@@ -428,6 +483,11 @@ def command_vision(args) -> int:
         result = vision.extend_issue(task_dir, manifest, args.issue_id, rounds=args.rounds, reason=args.reason)
     elif args.command == "vision-limit":
         result = vision.set_call_limit(task_dir, manifest, limit=None if args.unlimited else args.limit, reason=args.reason)
+    elif args.command == "vision-context-limit":
+        result = vision.set_context_limit(task_dir, manifest, max_context_chars=args.max_context_chars, reason=args.reason)
+    elif args.command == "vision-recover":
+        result = vision.recover_dispatch(task_dir, manifest, args.dispatch_id, reason=args.reason,
+                                         original_agent_id=args.original_agent_id, delivered_frame_ids=args.delivered_frame_id)
     elif args.command == "vision-reconcile":
         record, _ = vision.dispatch_input(task_dir, manifest, args.dispatch_id)
         received = state.read_json(task_dir / (".state/vision/" + args.dispatch_id + "-received.json"))
@@ -435,17 +495,18 @@ def command_vision(args) -> int:
                                       actual_model=received["actual_model"],
                                       model_calls=received.get("usage", {}).get("model_calls", 1), already_reserved=True)
     elif args.command == "vision-run":
-        result = vision.execute(task_dir, manifest, args.dispatch_id, host=args.host)
+        result = vision.execute(task_dir, manifest, args.dispatch_id, host=args.host, attempt_id=args.attempt_id)
     elif args.command == "vision-begin":
         record, _ = vision.dispatch_input(task_dir, manifest, args.dispatch_id)
-        result = vision.reserve_call(task_dir, manifest, record)
+        result = vision.reserve_call(task_dir, manifest, record, attempt_id=args.attempt_id, agent_id=args.agent_id)
     elif args.command == "vision-record":
         record, _ = vision.dispatch_input(task_dir, manifest, args.dispatch_id)
-        if record["status"] not in {"running", "complete", "model_unverified", "response_invalid"}:
+        if record["status"] not in {"running", "recovery_running", "complete", "model_unverified", "response_invalid"}:
             raise WorkflowError("use vision-begin before invoking host Agent tools; reconcile unknown requests instead of starting them twice")
         result = vision.record_result(task_dir, manifest, args.dispatch_id, state.read_json(Path(args.input).resolve()),
                                       actual_model=args.actual_model, agent_id=args.agent_id,
-                                      model_calls=None if args.model_calls_unknown else args.model_calls, already_reserved=True)
+                                      model_calls=None if args.model_calls_unknown else args.model_calls, already_reserved=True,
+                                      attempt_id=args.attempt_id)
     elif args.command == "clarity-search":
         resolved = _resolved_from_manifest(manifest, use_home=False)
         result = clarity.search(task_dir, manifest, batch_id=args.batch_id, frame_id=args.frame_id, issue_id=args.issue_id,
@@ -483,12 +544,21 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--project-root")
     start.add_argument("--use-local-key", action="store_true")
     start.add_argument("--skip-visuals", metavar="REASON", help="user explicitly says visual content is irrelevant; skip the entire visual pipeline")
+    start.add_argument("--visual-mode", choices=("evidence", state.ILLUSTRATIONS_MODE), default="evidence",
+                       help="evidence coverage or optional illustrations for a narrated document")
     start.set_defaults(handler=command_start)
 
     resume = subparsers.add_parser("resume")
     resume.add_argument("--task-dir", required=True)
     resume.add_argument("--use-local-key", action="store_true")
     resume.set_defaults(handler=command_resume)
+
+    reopen = subparsers.add_parser("illustrations-reopen", help="reuse a delivered draft task for an illustrations edition")
+    reopen.add_argument("--task-dir", required=True)
+    reopen.add_argument("--document", required=True, help="reviewed UTF-8 Markdown, with relative image links")
+    reopen.add_argument("--review-report", required=True)
+    reopen.add_argument("--reason", required=True)
+    reopen.set_defaults(handler=command_illustrations_reopen)
 
     start.add_argument("--provider", choices=config.PROVIDERS)
     start.add_argument("--only-provider", action="store_true")
@@ -584,18 +654,31 @@ def build_parser() -> argparse.ArgumentParser:
     budget.add_argument("--unlimited", action="store_true")
     limit.add_argument("--reason", required=True)
     limit.set_defaults(handler=command_vision)
-    for name in ("vision-run", "vision-begin", "vision-record", "vision-reconcile", "clarity-search", "clarity-apply", "screenshot-review"):
+    capacity = subparsers.add_parser("vision-context-limit", help="set the task's text context limit")
+    capacity.add_argument("--task-dir", required=True)
+    capacity.add_argument("--max-context-chars", type=int, required=True)
+    capacity.add_argument("--reason", required=True)
+    capacity.set_defaults(handler=command_vision)
+    for name in ("vision-run", "vision-begin", "vision-record", "vision-reconcile", "vision-recover",
+                 "clarity-search", "clarity-apply", "screenshot-review"):
         op = subparsers.add_parser(name)
         op.add_argument("--task-dir", required=True)
         op.set_defaults(handler=command_vision)
         if name.startswith("vision-"):
             op.add_argument("--dispatch-id", required=True)
+        if name in {"vision-run", "vision-begin", "vision-record"}:
+            op.add_argument("--attempt-id", help="the attempt ID returned by vision-recover")
         if name == "vision-run":
             op.add_argument("--host", choices=vision.HOSTS)
+        if name in {"vision-begin", "vision-record"}:
+            op.add_argument("--agent-id")
+        if name == "vision-recover":
+            op.add_argument("--reason", required=True)
+            op.add_argument("--original-agent-id")
+            op.add_argument("--delivered-frame-id", action="append", default=[])
         if name == "vision-record":
             op.add_argument("--input", required=True)
             op.add_argument("--actual-model")
-            op.add_argument("--agent-id")
             accounting = op.add_mutually_exclusive_group()
             accounting.add_argument("--model-calls", type=int)
             accounting.add_argument("--model-calls-unknown", action="store_true")

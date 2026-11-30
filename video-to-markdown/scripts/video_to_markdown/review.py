@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
+from PIL import Image
+
 from . import media, observations, state
 
 
@@ -16,6 +18,7 @@ CLASSIFICATIONS = {
     "unresolved",
 }
 IMAGE_LINK = re.compile(r"!\[[^\]\n]*\]\((?P<target><[^>\n]+>|[^\s)]+)(?:\s+[\"'][^\n]*?[\"'])?\)")
+OTHER_IMAGE = re.compile(r"!\[|<img\b", re.IGNORECASE)
 HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
 
 
@@ -47,19 +50,21 @@ def _safe_relative(task_dir: Path, value: str) -> Path | None:
     return resolved
 
 
-def _gfm_anchors(markdown: str) -> set[str]:
-    anchors = set()
+def _gfm_sections(markdown: str) -> dict[str, str]:
+    sections = {}
     counts: dict[str, int] = {}
-    for heading in HEADING.findall(markdown):
-        text = re.sub(r"[`*_~\[\]()]", "", heading.strip().lower())
+    headings = list(HEADING.finditer(markdown))
+    for index, heading in enumerate(headings):
+        text = re.sub(r"[`*_~\[\]()]", "", heading.group(1).strip().lower())
         text = re.sub(r"[^\w\-\s\u0080-\uffff]", "", text)
         slug = re.sub(r"\s+", "-", text).strip("-")
         if not slug:
             continue
         count = counts.get(slug, 0)
         counts[slug] = count + 1
-        anchors.add("#%s%s" % (slug, "-%d" % count if count else ""))
-    return anchors
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
+        sections["#%s%s" % (slug, "-%d" % count if count else "")] = markdown[heading.end():end]
+    return sections
 
 
 def _verify_source(manifest: dict, blockers: list[str]) -> None:
@@ -143,6 +148,8 @@ def _verify_transcript_timing(
     transcript_doc: dict,
     duration_ms: object,
     blockers: list[str],
+    *,
+    require_timing: bool = False,
 ) -> None:
     segments = transcript_doc.get("segments")
     if not isinstance(segments, list):
@@ -155,7 +162,7 @@ def _verify_transcript_timing(
         segment_id = segment.get("segment_id") or "at index %d" % index
         start_ms = segment.get("start_ms")
         end_ms = segment.get("end_ms")
-        if start_ms is None and end_ms is None:
+        if start_ms is None and end_ms is None and not require_timing:
             continue
         if (
             type(start_ms) is not int
@@ -168,33 +175,125 @@ def _verify_transcript_timing(
             )
 
 
-def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) -> dict:
+def illustration_sources(task_dir: Path, manifest: dict) -> dict[str, dict]:
+    """Index retained original frames and clips by their task-relative path."""
+    from .vision import all_frames
+
+    records = {}
+    frames_root = task_dir / "assets" / "frames"
+    for summary in manifest.get("batches", []):
+        try:
+            batch = state.read_json(task_dir / summary["state_path"])
+        except state.StateError:
+            continue  # Absence matters only if a selected file needs this batch.
+        for frame in all_frames(batch):
+            path = Path(frame["path"]).resolve()
+            if path.suffix.lower() == ".png" and path.is_relative_to(frames_root) and frame.get("pts_verified") and frame.get("crop") is None:
+                timestamp = frame["pts_ms"]
+                records[path.relative_to(task_dir).as_posix()] = {
+                    "start_ms": timestamp, "end_ms": timestamp, "sha256": frame["sha256"], "size_bytes": frame["size_bytes"],
+                }
+    for clip in manifest.get("motion_assets", []):
+        clip_path = _safe_relative(task_dir, clip["path"])
+        if clip_path and clip_path.suffix.lower() == ".gif" and clip_path.is_relative_to(task_dir / "assets" / "motion"):
+            records[clip_path.relative_to(task_dir).as_posix()] = {
+                key: clip[key] for key in ("start_ms", "end_ms", "sha256", "size_bytes")
+            }
+    return records
+
+
+def _verify_illustrations(task_dir: Path, manifest: dict, report: dict, sections: dict[str, str],
+                          spoken_anchors: set[str], markdown_media: set[str], blockers: list[str]) -> list[dict]:
+    selected = report.get("illustrations")
+    if not isinstance(selected, list):
+        blockers.append("illustrations must be an array (use [] for a text-only document)")
+        return []
+    if not manifest["vision"]["enabled"] and (selected or markdown_media):
+        blockers.append("explicitly skipped visuals cannot include illustrations")
+        return []
+    section_links = {
+        anchor: [unquote(match.group("target").strip("<>")) for match in IMAGE_LINK.finditer(sections[anchor])]
+        for anchor in spoken_anchors
+    }
+    sources = illustration_sources(task_dir, manifest) if selected else {}
+    confirmed = []
+    declared: set[tuple[str, str]] = set()
+    duration = manifest.get("source", {}).get("duration_ms")
+    for item in selected:
+        if not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key].strip()
+                                                for key in ("path", "document_anchor", "purpose")):
+            blockers.append("each illustration needs path, document_anchor and purpose")
+            continue
+        path, anchor = item["path"], item["document_anchor"]
+        placement = (anchor, path)
+        if placement in declared or section_links.get(anchor, []).count(path) != 1:
+            blockers.append("illustration must appear once in its narrated section: %s at %s" % (path, anchor))
+            continue
+        declared.add(placement)
+        original = sources.get(path)
+        file = _safe_relative(task_dir, path)
+        if original is None or file is None or not file.is_file():
+            blockers.append("illustration has no retained original frame or clip: " + path)
+            continue
+        start, end = original["start_ms"], original["end_ms"]
+        gif = file.suffix.lower() == ".gif"
+        if (type(start) is not int or type(end) is not int or type(duration) is not int
+                or not 0 <= start <= end <= duration or (gif and start == end)):
+            blockers.append("illustration has invalid source timing: " + path)
+            continue
+        try:
+            if state.sha256_file(file) != (original["sha256"], original["size_bytes"]):
+                raise ReviewError("original file hash or size changed")
+            with Image.open(file) as image:
+                if image.format != ("GIF" if gif else "PNG"):
+                    raise ReviewError("file format differs from its extension")
+                for frame_index in range(getattr(image, "n_frames", 1)):
+                    image.seek(frame_index)
+                    image.load()
+        except (OSError, ValueError, EOFError, Image.DecompressionBombError) as exc:
+            blockers.append("illustration integrity failed for %s: %s" % (path, exc))
+            continue
+        confirmed.append({"path": path, "document_anchor": anchor, "purpose": item["purpose"], **original})
+    embedded = {(anchor, path) for anchor, links in section_links.items() for path in links}
+    if embedded != declared or markdown_media != {path for _, path in declared}:
+        blockers.append("every embedded illustration must be declared in its narrated section")
+    return confirmed
+
+
+def check_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False,
+               manuscript: bytes | None = None, report: dict | None = None) -> dict:
     blockers: list[str] = []
     gaps: list[str] = []
     undispatched_batches: set[str] = set()
     _verify_source(manifest, blockers)
     enabled = manifest.get("vision", {}).get("enabled", True)
-    _verify_batch_artifacts(task_dir, manifest, blockers, gaps)
-    _verify_motion(task_dir, manifest, blockers)
-    if enabled and not manifest.get("adaptive_review_performed"):
-        blockers.append("adaptive second-pass review has not been recorded")
+    illustrating = state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE
+    if not illustrating:
+        _verify_batch_artifacts(task_dir, manifest, blockers, gaps)
+        _verify_motion(task_dir, manifest, blockers)
+        if enabled and not manifest.get("adaptive_review_performed"):
+            blockers.append("adaptive second-pass review has not been recorded")
     visual_state = manifest.get("vision", {})
-    if enabled and not visual_state.get("route"):
+    if enabled and not illustrating and not visual_state.get("route"):
         blockers.append("vision method has not been selected")
-    if not enabled and (not visual_state.get("reason") or manifest.get("batches") or manifest.get("motion_assets")):
+    if not illustrating and not enabled and (not visual_state.get("reason") or manifest.get("batches") or manifest.get("motion_assets")):
         blockers.append("skipped visuals must have an explicit reason and no visual work or media")
 
     document_name = manifest.get("artifacts", {}).get("document")
     document_path = _safe_relative(task_dir, str(document_name or ""))
     markdown = ""
-    if document_path is None or not document_path.is_file():
+    document_bytes = manuscript
+    if document_path is None or (manuscript is None and not document_path.is_file()):
         blockers.append("document Markdown is missing or unsafe")
     else:
         try:
-            markdown = document_path.read_text(encoding="utf-8")
-        except OSError as exc:
+            if document_bytes is None:
+                document_bytes = document_path.read_bytes()
+            markdown = document_bytes.decode("utf-8")
+        except (OSError, UnicodeError) as exc:
             blockers.append("cannot read document Markdown: %s" % exc)
-    anchors = _gfm_anchors(markdown)
+    sections = _gfm_sections(markdown)
+    anchor_order = {anchor: index for index, anchor in enumerate(sections)}
     markdown_media = set()
     for match in IMAGE_LINK.finditer(markdown):
         value = unquote(match.group("target").strip("<>"))
@@ -205,27 +304,37 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
             markdown_media.add(value)
 
     transcript_doc = _read_required_json(task_dir / "transcript.json", blockers)
-    visual_doc = _read_required_json(task_dir / "visual-observations.json", blockers)
-    review_doc = _read_required_json(task_dir / "review-report.json", blockers)
+    visual_doc = {} if illustrating else _read_required_json(task_dir / "visual-observations.json", blockers)
+    report_name = manifest.get("artifacts", {}).get("review_report", "review-report.json")
+    review_doc = _read_required_json(task_dir / report_name, blockers) if report is None else report
     _verify_transcript_timing(
         transcript_doc,
         manifest.get("source", {}).get("duration_ms"),
         blockers,
+        require_timing=illustrating,
     )
-    transcript_ids = {
-        item["segment_id"]
+    spoken = {
+        item["segment_id"]: item
         for item in transcript_doc.get("segments") or []
         if isinstance(item, dict) and isinstance(item.get("segment_id"), str)
     }
+    transcript_ids = set(spoken)
     latest_visual = observations.latest_observations(visual_doc)
-    if not enabled:
+    if illustrating:
+        if OTHER_IMAGE.search(IMAGE_LINK.sub("", markdown)):
+            blockers.append("illustrations require inline Markdown image links with local files")
+        if not spoken or any(not isinstance(segment.get("text"), str) or not segment["text"].strip() for segment in spoken.values()):
+            blockers.append("illustrations mode requires a saved spoken transcript")
+        if review_doc.get("visual_mode") != state.ILLUSTRATIONS_MODE:
+            blockers.append("illustrations review report requires visual_mode=illustrations")
+    elif not enabled:
         if latest_visual or markdown_media or visual_doc.get("status") != "skipped":
             blockers.append("visuals were explicitly skipped; visual evidence or media must not be fabricated")
         if not transcript_ids:
             blockers.append("skipped visuals require actual subtitle/audio evidence")
     elif not transcript_ids and (transcript_doc.get("source", {}).get("kind") != "no_audio" or manifest.get("asr", {}).get("state") != "skipped_no_audio"):
         blockers.append("empty transcript must have a verified no-audio source state")
-    if enabled:
+    if enabled and not illustrating:
         from .vision import all_frames, dispatch_input
         for summary in manifest.get("batches", []):
             batch = state.read_json(task_dir / summary["state_path"])
@@ -293,6 +402,8 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
     expected_start = 0
     consumed_transcript = set()
     consumed_observations = set()
+    spoken_anchors: set[str] = set()
+    last_anchor = -1
     duration = manifest.get("source", {}).get("duration_ms")
     for index, interval in enumerate(intervals):
         if not isinstance(interval, dict):
@@ -312,13 +423,14 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
         expected_start = end_ms
         if type(duration) is int and end_ms > duration:
             blockers.append("review interval %d exceeds video duration" % index)
-        if classification not in CLASSIFICATIONS:
+        if not isinstance(classification, str) or classification not in CLASSIFICATIONS:
             blockers.append("review interval %d has an unknown classification" % index)
             continue
         cited_observations = interval.get("observation_ids") or []
         cited_transcript = interval.get("transcript_segment_ids") or []
-        if not isinstance(cited_observations, list) or not isinstance(cited_transcript, list):
-            blockers.append("review interval %d evidence IDs must be arrays" % index)
+        if (not isinstance(cited_observations, list) or not isinstance(cited_transcript, list)
+                or any(not isinstance(value, str) for value in [*cited_observations, *cited_transcript])):
+            blockers.append("review interval %d evidence IDs must be arrays of strings" % index)
             continue
         unknown_observations = set(cited_observations) - observation_ids
         unknown_transcript = set(cited_transcript) - transcript_ids
@@ -331,6 +443,26 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
         reason = interval.get("reason")
         anchor = interval.get("document_anchor")
         interval_media = interval.get("media") or []
+        if illustrating:
+            if (classification not in {"represented_in_body", "deliberately_skipped", "unresolved"}
+                    or cited_observations or interval_media or interval.get("issue_ids")):
+                blockers.append("illustrations review interval %d must describe spoken coverage only" % index)
+                continue
+            if classification == "deliberately_skipped" and cited_transcript:
+                blockers.append("spoken segments cannot be marked as a skipped interval")
+            for segment_id in cited_transcript:
+                segment = spoken.get(segment_id, {})
+                first_ms, last_ms = segment.get("start_ms"), segment.get("end_ms")
+                if type(first_ms) is int and type(last_ms) is int and (first_ms >= end_ms or last_ms < start_ms):
+                    blockers.append("transcript segment %s is outside its review interval" % segment_id)
+            if classification == "represented_in_body" and isinstance(anchor, str) and anchor in sections:
+                body = IMAGE_LINK.sub("", sections[anchor])
+                if not re.search(r"[^\W\d_]", re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)):
+                    blockers.append("narrated section has no prose: " + anchor)
+                if anchor_order[anchor] < last_anchor:
+                    blockers.append("narrated sections must follow the source timeline")
+                last_anchor = anchor_order[anchor]
+                spoken_anchors.add(anchor)
         if classification == "unresolved":
             gaps.append("timed unresolved interval: %s..%s" % (start_ms, end_ms))
             if not isinstance(reason, str) or not reason.strip() or reason not in markdown or media.format_timecode(start_ms) not in markdown:
@@ -339,7 +471,7 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
             if not isinstance(reason, str) or not reason.strip():
                 blockers.append("skipped interval %d requires a concrete reason" % index)
         else:
-            if not isinstance(anchor, str) or anchor not in anchors:
+            if not isinstance(anchor, str) or anchor not in sections:
                 blockers.append("represented interval %d cites a missing document anchor" % index)
             if not cited_observations and not cited_transcript:
                 blockers.append("represented interval %d cites no source evidence" % index)
@@ -381,6 +513,7 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
             "unexplained visual observations: %s" % ", ".join(sorted(missing_observations))
         )
 
+    selected_media = _verify_illustrations(task_dir, manifest, review_doc, sections, spoken_anchors, markdown_media, blockers) if illustrating else []
     draft_ready = False
     if allow_draft and gaps:
         if "待复核草稿" not in markdown and "DRAFT" not in markdown:
@@ -394,7 +527,9 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
                     blockers.append("unresolved observation must be represented as a timed gap: " + obs["observation_id"])
         limit = visual_state.get("call_limit")
         call_budget_exhausted = limit is not None and visual_state.get("model_calls", 0) >= limit
-        for interval in unresolved_intervals:
+        for interval in unresolved_intervals if not illustrating else []:
+            if type(interval.get("start_ms")) is not int or type(interval.get("end_ms")) is not int:
+                continue
             issues = [visual_state.get("issues", {}).get(key, {}) for key in interval.get("issue_ids", [])]
             covered_to = interval["start_ms"]
             for issue in sorted((i for i in issues if i.get("rounds", 0) >= i.get("max_rounds", 2)), key=lambda i: i.get("start_ms", -1)):
@@ -403,7 +538,7 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
             bounded = call_budget_exhausted or covered_to >= interval["end_ms"]
             if not bounded:
                 blockers.append("each draft gap needs its own saved exhausted issue or model-call budget")
-        for batch in manifest.get("batches", []):
+        for batch in manifest.get("batches", []) if not illustrating else []:
             unobserved = batch["batch_id"] in undispatched_batches or not any(o.get("batch_id") == batch["batch_id"] for o in latest_visual)
             if unobserved and not any(i["start_ms"] <= batch["start_ms"] and i["end_ms"] >= batch["end_ms"] for i in unresolved_intervals):
                 blockers.append("unobserved batch must be covered by a timed unresolved interval: " + batch["batch_id"])
@@ -415,13 +550,22 @@ def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) 
         "gaps": gaps,
         "checked_at": state.utc_now(),
         "blockers": blockers + ([] if draft_ready else gaps),
-        "document_sha256": hashlib.sha256(markdown.encode("utf-8")).hexdigest()
-        if markdown
-        else None,
+        "document_sha256": hashlib.sha256(document_bytes if illustrating and document_bytes is not None else
+                                         markdown.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")).hexdigest()
+        if markdown else None,
     }
+    if illustrating:
+        result.update(visual_mode=state.ILLUSTRATIONS_MODE, illustrations=selected_media)
+        if transcript_doc:
+            result["transcript_sha256"] = state.sha256_file(task_dir / "transcript.json")[0]
+    return result
+
+
+def validate_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False) -> dict:
+    result = check_task(task_dir, manifest, allow_draft=allow_draft)
     manifest["validation"] = result
     if result["complete"] or manifest.get("stage") == "complete":
         manifest["completed_once"] = True
-    manifest["stage"] = "validated" if result["complete"] else "draft_validated" if draft_ready else "blocked_validation"
+    manifest["stage"] = "validated" if result["complete"] else "draft_validated" if result["draft_ready"] else "blocked_validation"
     state.save_manifest(task_dir, manifest)
     return result

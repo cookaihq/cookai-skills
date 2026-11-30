@@ -19,35 +19,65 @@ TASK_SCHEMA_VERSION = 4
 SKILL_VERSION = __version__
 MANIFEST_NAME = "manifest.json"
 PRIVATE_RELATIVE = Path(".state") / "private.json"
+ILLUSTRATIONS_MODE = "illustrations"
 
 
 class StateError(ValueError):
     pass
 
 
+def visual_mode(manifest: dict) -> str:
+    return manifest.get("vision", {}).get("mode", "evidence")
+
+
+def _check_task_schema(task_dir: Path) -> None:
+    if read_json(task_dir / MANIFEST_NAME).get("schema_version") != TASK_SCHEMA_VERSION:
+        raise StateError("unsupported task schema: this version resumes only schema 4; files were preserved and no transcription was resubmitted")
+
+
 @contextmanager
 def task_lock(task_dir: Path):
     """Lock before reading mutable task state; the OS releases it after a crash."""
-    lock_manifest = read_json(task_dir / MANIFEST_NAME)
-    if lock_manifest.get("schema_version") != TASK_SCHEMA_VERSION:
-        raise StateError("unsupported task schema: this version resumes only schema 4; files were preserved and no transcription was resubmitted")
     if os.name == "nt":
-        import win32api
-        import win32event
-        identity = hashlib.sha256(lock_manifest["task_id"].encode()).hexdigest()
-        handle = win32event.CreateMutex(None, False, "Local\\video-to-markdown-" + identity)
-        acquired = False
+        import pywintypes
+        import win32con
+        import win32file
+        import winerror
+
+        # A file byte-range lock is shared by native and sandboxed processes
+        # opening the same task on disk, even in different object namespaces.
+        # Keep it outside the task because Windows cannot rename a directory
+        # with this descendant handle open, even with FILE_SHARE_DELETE.
+        # The directory's file ID survives rename and needs no manifest read.
+        identity = task_dir.stat()
+        lock_dir = task_dir.parent / ".video-to-markdown-locks"
+        lock_dir.mkdir(exist_ok=True)
+        lock_path = lock_dir / f"{identity.st_dev:x}-{identity.st_ino:x}.lock"
         try:
-            acquired = win32event.WaitForSingleObject(handle, 0) in (0, 0x80)
-            if not acquired:
-                raise StateError("task is already running in another process")
-            yield
+            handle = win32file.CreateFile(str(lock_path), win32con.GENERIC_WRITE,
+                                         win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
+                                         None, win32con.OPEN_ALWAYS, win32con.FILE_ATTRIBUTE_NORMAL, None)
+        except pywintypes.error as exc:
+            raise StateError("cannot open task lock: %s" % exc) from exc
+        overlapped = pywintypes.OVERLAPPED()
+        try:
+            try:
+                win32file.LockFileEx(handle, win32con.LOCKFILE_EXCLUSIVE_LOCK | win32con.LOCKFILE_FAIL_IMMEDIATELY,
+                                     1, 0, overlapped)
+            except pywintypes.error as exc:
+                if exc.winerror == winerror.ERROR_LOCK_VIOLATION:
+                    raise StateError("task is already running in another process") from exc
+                raise StateError("cannot lock task state: %s" % exc) from exc
+            try:
+                _check_task_schema(task_dir)
+                yield
+            finally:
+                win32file.UnlockFileEx(handle, 1, 0, overlapped)
         finally:
-            if acquired:
-                win32event.ReleaseMutex(handle)
-            win32api.CloseHandle(handle)
+            handle.Close()
     else:
         import importlib
+        _check_task_schema(task_dir)
         fcntl = importlib.import_module("fcntl")
         with (task_dir / ".state" / "task.lock").open("a+b") as handle:
             try:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from . import sampling, state
@@ -61,6 +62,7 @@ def record(
     batch_id: str,
     input_document: dict,
     receipt_id: str | None = None,
+    before_write: Callable[[], None] | None = None,
 ) -> dict:
     if not isinstance(input_document, dict) or input_document.get("schema_version") != 1:
         raise ObservationError("observation input must use schema_version 1")
@@ -71,9 +73,13 @@ def record(
         raise ObservationError("observation input must contain a non-empty observations array")
     summary, batch_state = sampling.load_batch(task_dir, manifest, batch_id)
     valid_frames = _frame_ids(batch_state)
-    existing = state.read_json(task_dir / "visual-observations.json")
+    observation_path = task_dir / manifest.get("artifacts", {}).get("visual_observations", "visual-observations.json")
+    existing = state.read_json(observation_path)
     previous_receipt = next((r for r in existing.get("revisions", []) if receipt_id and r.get("receipt_id") == receipt_id), None)
     if previous_receipt:
+        if before_write is not None:
+            before_write()
+            _save_batch_revision(task_dir, manifest, summary, batch_state, existing, previous_receipt["batch_revision"])
         return previous_receipt
     previous_by_id = {item["observation_id"]: item for item in latest_observations(existing)}
     revision_number = int(batch_state.get("observation_revisions", 0)) + 1
@@ -134,11 +140,18 @@ def record(
         }
     )
     existing["latest"] = latest_observations(existing)
-    state.atomic_write_json(task_dir / "visual-observations.json", existing)
-    batch_state["observation_revisions"] = revision_number
+    if before_write is not None:
+        before_write()
+    state.atomic_write_json(observation_path, existing)
+    _save_batch_revision(task_dir, manifest, summary, batch_state, existing, revision_number)
+    return {"batch_id": batch_id, "revision": revision_number, "observations": normalized}
+
+
+def _save_batch_revision(task_dir: Path, manifest: dict, summary: dict, batch_state: dict,
+                         document: dict, revision_number: int) -> None:
+    batch_state["observation_revisions"] = max(batch_state.get("observation_revisions", 0), revision_number)
     state.atomic_write_json(task_dir / summary["state_path"], batch_state)
     unresolved = any(item["confidence"] == "uncertain" or item["needs_resample"]
-                     for item in existing["latest"] if item["batch_id"] == batch_id)
+                     for item in document["latest"] if item["batch_id"] == summary["batch_id"])
     summary["status"] = "needs_resample" if unresolved else "observed"
     state.save_manifest(task_dir, manifest)
-    return {"batch_id": batch_id, "revision": revision_number, "observations": normalized}

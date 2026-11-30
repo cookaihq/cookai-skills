@@ -26,6 +26,127 @@ def initialize(video: str, task_name: str, copy_directory: Path | None) -> dict:
     }
 
 
+def reopen_illustrations(task_dir: Path, manifest: dict, *, document: Path, report_path: Path, reason: str) -> dict:
+    """Import a reviewed edition while retaining the original draft and receipts."""
+    reason = reason.strip()
+    if not reason:
+        raise DeliveryError("provide the reason for reopening this draft as illustrations")
+    input_bytes = document.read_bytes()
+    input_report = state.read_json(report_path)
+    if not isinstance(input_report, dict) or input_report.get("document") != document.name:
+        raise DeliveryError("the review report must identify the supplied Markdown filename")
+    input_identity = {
+        "input_document_sha256": hashlib.sha256(input_bytes).hexdigest(),
+        "input_review_sha256": hashlib.sha256(state.canonical_json(input_report)).hexdigest(),
+        "reason": reason,
+    }
+    reopening = manifest.get("illustrations_reopened")
+    if reopening:
+        if any(reopening[key] != value for key, value in input_identity.items()):
+            raise DeliveryError("this task already has an illustrations edition; edit its working document and report")
+        return _reopened_edition(task_dir, manifest)
+    if (state.visual_mode(manifest) != "evidence" or not manifest.get("draft_delivered_once")
+            or manifest.get("delivery", {}).get("status") != "complete"):
+        raise DeliveryError("illustrations-reopen requires an existing delivered evidence-mode draft")
+
+    retained = dict(manifest["artifacts"])
+    old_document = task_dir / retained["document"]
+    old_report = task_dir / retained.get("review_report", "review-report.json")
+    suffix = "-illustrations.md"
+    edition_stem = old_document.stem.encode("utf-8")[:240 - len(suffix)].decode("utf-8", "ignore")
+    updated_document = paths.safe_leaf(edition_stem + suffix, require_markdown=True)
+    updated_report = "review-report-illustrations.json"
+    imported, report = _import_illustration_links(task_dir, manifest, document, input_bytes, input_report)
+    report["document"] = updated_document
+
+    manifest["illustrations_reopened"] = {
+        **input_identity, "reopened_at": state.utc_now(), "previous_stage": manifest["stage"],
+        "previous_artifacts": retained,
+        "previous_document_sha256": state.sha256_file(old_document)[0],
+        "previous_review_sha256": state.sha256_file(old_report)[0],
+        "previous_delivery": dict(manifest["delivery"]), "previous_validation": manifest.get("validation"),
+    }
+    manifest["artifacts"].update(document=updated_document, review_report=updated_report,
+                                 visual_observations="visual-illustrations.json")
+    manifest["vision"]["mode"] = state.ILLUSTRATIONS_MODE
+    validated = review.check_task(task_dir, manifest, allow_draft=True, manuscript=imported, report=report)
+    if not (validated["complete"] or validated["draft_ready"]):
+        raise DeliveryError("illustrations edition failed validation: %s" % "; ".join(validated["blockers"]))
+
+    # Write only new files before publishing their pointers. A replay after a
+    # partial write accepts identical bytes and completes the remaining files.
+    new_files = {
+        task_dir / updated_document: imported,
+        task_dir / updated_report: state.canonical_json(report),
+        task_dir / manifest["artifacts"]["visual_observations"]: state.canonical_json({"schema_version": 1, "revisions": []}),
+    }
+    for file, data in new_files.items():
+        _check_existing(file, data)
+    for file, data in new_files.items():
+        if not _check_existing(file, data):
+            state.atomic_write_bytes(file, data, mode=0o644 if file.suffix == ".md" else 0o600)
+    manifest["delivery"].update(status="pending", files={})
+    manifest.pop("draft_delivered_once", None)
+    manifest.pop("completed_once", None)
+    manifest["validation"] = validated
+    manifest["stage"] = "validated" if validated["complete"] else "draft_validated"
+    state.save_manifest(task_dir, manifest)
+    return _reopened_edition(task_dir, manifest)
+
+
+def _reopened_edition(task_dir: Path, manifest: dict) -> dict:
+    artifacts = manifest["artifacts"]
+    return {"task_id": manifest["task_id"], "task_dir": str(task_dir), "stage": manifest["stage"],
+            "document": str(task_dir / artifacts["document"]), "review_report": str(task_dir / artifacts["review_report"]),
+            "next_action": "resume", "validation": manifest["validation"]}
+
+
+def _import_illustration_links(task_dir: Path, manifest: dict, document: Path,
+                               manuscript: bytes, report: dict) -> tuple[bytes, dict]:
+    try:
+        markdown = manuscript.decode("utf-8")
+    except UnicodeError as exc:
+        raise DeliveryError("the illustrations manuscript must be UTF-8 Markdown") from exc
+    if not review.IMAGE_LINK.search(markdown):
+        return manuscript, dict(report)
+    sources = review.illustration_sources(task_dir, manifest)
+    links: dict[str, str] = {}
+
+    def replace(match):
+        target = unquote(match.group("target").strip("<>"))
+        if target not in links:
+            # An already-canonical link can refer directly to the retained data.
+            # A portable copy must match a saved source by hash, size and, where
+            # the same pixels occur at multiple times, the original basename.
+            local = review._safe_relative(document.parent, target)
+            if local is not None and local.is_file():
+                identity = state.sha256_file(local)
+                candidates = [path for path, source in sources.items()
+                              if (source["sha256"], source["size_bytes"]) == identity]
+                named = [path for path in candidates if Path(path).name == local.name]
+                if target in candidates:
+                    candidates = [target]
+                elif named:
+                    candidates = named
+            else:
+                candidates = [target] if target in sources else []
+            if len(candidates) != 1:
+                raise DeliveryError("illustration link does not identify one retained original: " + target)
+            links[target] = candidates[0]
+        return _replace_link_target(match, links[target])
+
+    imported = review.IMAGE_LINK.sub(replace, markdown)
+    selected = report.get("illustrations")
+    if isinstance(selected, list):
+        report = {**report, "illustrations": [
+            {**item, "path": links.get(item["path"], item["path"])}
+            if isinstance(item, dict) and isinstance(item.get("path"), str) else item for item in selected
+        ]}
+    else:
+        report = dict(report)
+    return imported.encode("utf-8"), report
+
+
 def _rebase(value, old: Path, new: Path):
     """Relocate whole absolute path values, never replace text inside prose or URLs."""
     if isinstance(value, dict):
@@ -63,9 +184,10 @@ def recover_rename(task_dir: Path) -> Path:
         source.rename(destination)
     if not destination.is_file():
         raise DeliveryError("document missing during rename recovery: %s" % destination)
-    report = state.read_json(task_dir / "review-report.json")
+    report_path = task_dir / manifest["artifacts"].get("review_report", "review-report.json")
+    report = state.read_json(report_path)
     report["document"] = new_name
-    state.atomic_write_json(task_dir / "review-report.json", report)
+    state.atomic_write_json(report_path, report)
     manifest["artifacts"]["document"] = new_name
     state.save_manifest(task_dir, manifest)
     if old != new and task_dir == old:
@@ -89,6 +211,9 @@ def recover_rename(task_dir: Path) -> Path:
         # serialized bytes, so repair the hashes as part of the same recovery.
         for dispatch in manifest.get("vision", {}).get("dispatches", []):
             dispatch["input_sha256"] = state.sha256_file(task_dir / dispatch["input"])[0]
+            recovery = dispatch.get("recovery")
+            if recovery and recovery.get("execution_context"):
+                recovery["execution_context_sha256"] = state.sha256_file(task_dir / recovery["execution_context"])[0]
     manifest["task_dir_name"] = task_dir.name
     manifest["delivery"].pop("rename_pending")
     manifest["delivery"]["status"] = "named"
@@ -125,15 +250,19 @@ def _copy_plan(task_dir: Path, manifest: dict) -> dict[Path, bytes]:
             raise DeliveryError("unsupported copy media: %s" % target)
         output = directory / asset_name / relative
         plan[output] = source.read_bytes()
-        link = quote((Path(asset_name) / relative).as_posix(), safe="/-._~")
-        start, end = match.span("target")
-        return match.group(0)[:start - match.start()] + link + match.group(0)[end - match.start():]
+        return _replace_link_target(match, (Path(asset_name) / relative).as_posix())
 
     markdown = review.IMAGE_LINK.sub(replace, markdown)
     plan[destination] = markdown.encode("utf-8")  # Publish Markdown after its media.
     if any(not path.resolve().is_relative_to(directory.resolve()) for path in plan):
         raise DeliveryError("a copy target resolves outside the selected copy directory")
     return plan
+
+
+def _replace_link_target(match, relative: str) -> str:
+    link = quote(relative, safe="/-._~")
+    start, end = match.span("target")
+    return match.group(0)[:start - match.start()] + link + match.group(0)[end - match.start():]
 
 
 def _check_existing(path: Path, data: bytes) -> bool:
@@ -190,26 +319,29 @@ def finalize(task_dir: Path, *, title: str | None, keep_name: bool, copy_directo
         raise DeliveryError("inspect the video, then use --title for an opaque filename or --keep-name for a meaningful filename")
     if settings["name_decision"] and (decision, chosen_title) != (settings["name_decision"], settings["title"]):
         raise DeliveryError("this task already has a final naming decision; resume it without a new title")
-    task_name, document_name = paths.output_names(settings["timestamp"], settings["original_filename"], chosen_title)
-    new_dir = task_dir.parent / task_name
-    new_doc = task_dir / document_name
-    if new_dir != task_dir and new_dir.exists():
-        raise DeliveryError("task rename target already exists: %s" % new_dir)
-    if document_name != manifest["artifacts"]["document"] and new_doc.exists():
-        raise DeliveryError("document rename target already exists: %s" % new_doc)
     if copy_directory is not None:
         settings["copy_directory"] = str(Path(copy_directory).expanduser().resolve())
-    settings.update(name_decision=decision, title=chosen_title, status="naming")
-    settings["rename_pending"] = {
-        "old_directory": str(task_dir), "new_directory": str(new_dir),
-        "old_document": manifest["artifacts"]["document"], "new_document": document_name,
-    }
-    state.save_manifest(task_dir, manifest)
-    task_dir = recover_rename(task_dir)
-    task_dir, manifest, _ = state.load_task(task_dir)
-    validation = review.validate_task(task_dir, manifest, allow_draft=draft)
-    if not validation["complete"] and not (draft and validation.get("draft_ready")):
-        raise DeliveryError("renamed task failed validation: %s" % "; ".join(validation["blockers"]))
+    validation = result
+    document_name = manifest["artifacts"]["document"]
+    if not manifest.get("illustrations_reopened"):
+        task_name, document_name = paths.output_names(settings["timestamp"], settings["original_filename"], chosen_title)
+        new_dir = task_dir.parent / task_name
+        new_doc = task_dir / document_name
+        if new_dir != task_dir and new_dir.exists():
+            raise DeliveryError("task rename target already exists: %s" % new_dir)
+        if document_name != manifest["artifacts"]["document"] and new_doc.exists():
+            raise DeliveryError("document rename target already exists: %s" % new_doc)
+        settings.update(name_decision=decision, title=chosen_title, status="naming")
+        settings["rename_pending"] = {
+            "old_directory": str(task_dir), "new_directory": str(new_dir),
+            "old_document": manifest["artifacts"]["document"], "new_document": document_name,
+        }
+        state.save_manifest(task_dir, manifest)
+        task_dir = recover_rename(task_dir)
+        task_dir, manifest, _ = state.load_task(task_dir)
+        validation = review.validate_task(task_dir, manifest, allow_draft=draft)
+        if not validation["complete"] and not (draft and validation.get("draft_ready")):
+            raise DeliveryError("renamed task failed validation: %s" % "; ".join(validation["blockers"]))
     manifest["delivery"]["status"] = "copying"
     state.save_manifest(task_dir, manifest)
     try:
@@ -233,5 +365,9 @@ def finalize(task_dir: Path, *, title: str | None, keep_name: bool, copy_directo
         manifest["draft_delivered_once"] = True
     state.save_manifest(task_dir, manifest)
     copied = str(Path(settings["copy_directory"]) / document_name) if settings["copy_directory"] else None
-    return {"task_dir": str(task_dir), "document": str(task_dir / document_name),
-            "copy_document": copied, "stage": manifest["stage"], "validation": validation}
+    result = {"task_dir": str(task_dir), "document": str(task_dir / document_name),
+              "copy_document": copied, "stage": manifest["stage"], "validation": validation}
+    if state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE:
+        result["review_report"] = str(task_dir / manifest["artifacts"]["review_report"])
+        result["visual_mode"] = state.ILLUSTRATIONS_MODE
+    return result
