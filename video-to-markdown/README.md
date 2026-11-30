@@ -1,4 +1,16 @@
-# video-to-markdown
+## video-to-markdown
+
+### Webinar 和课件讲解
+
+> 请按讲师原来的顺序整理完整讲解。只有能帮读者理解对应段落的画面才配图，模糊的中间读数可以略过。
+
+Agent 会用 `--visual-mode illustrations` 保存这个任务的要求。选用的 PNG 和 GIF 会核对来源时间、文件及正文位置。没有合适配图时可以交付纯文字。影响讲解的转写缺项继续按时间标为待复核。
+
+已有交付草稿时，可以请 Agent 把核对过的讲解稿和配图接续到同一任务。新版使用独立的文稿和交付路径，旧草稿及其回执仍可回查。见[模式和原任务接续命令](references/workflow.md#webinar-illustrations)。
+
+## 恢复一组中断的识图
+
+可以对 Agent 说：“继续这份视频任务。先查这组中断时的原查看会话和结果。如果没取回完整结果，请只为我选定的派发开一个新会话，用同一个模型看原图，再登记复核结果。”Agent 保留原尝试和其他组的回执。已有任务超出文本容量时，可为该任务显式调整上限。详见[单组恢复命令](references/vision-routing.md#recover-one-interrupted-host-agent-dispatch)。
 
 ## 4.5.0 配置保存
 

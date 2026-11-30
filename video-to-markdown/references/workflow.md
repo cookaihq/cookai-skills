@@ -1,4 +1,4 @@
-# Workflow Reference
+## Workflow Reference
 
 ## Output Resolution
 
@@ -20,6 +20,8 @@ The invocation directory, project root, and Skill directory are separate facts:
 
 ## Agent Loop
 
+For a saved `visual_mode: illustrations`, follow [Webinar illustrations](#webinar-illustrations).
+
 1. Run `start` or `resume` and inspect its JSON result.
    Relay any `vision_notice` according to [the mandatory notice rule](vision-routing.md#announce-before-recognition), including with fixed settings and pending transcription, before the first image call in this run.
    If it returns a transcription action, follow [transcription.md](transcription.md) before continuing. Exit code zero alone does not mean transcription or the document is complete. Always relay default/identity save results and dependency result-check notices, including after a successful resume.
@@ -31,6 +33,24 @@ The invocation directory, project root, and Skill directory are separate facts:
 7. Write the returned `document` path, then `review-report.json` with that document's filename.
 8. Review final screenshots through `screenshot-review`, selected-route execution and `--accept`. Run `validate`; repair blockers. Bounded unresolved work uses timed draft intervals and the `--draft` flag on adaptive review, validation and finalization.
 9. Follow the naming decision in SKILL.md, then run `finalize --title <title>` or `finalize --keep-name`. It applies the final names and produces the requested copy. Return the paths from the command, including the optional copy.
+
+### Webinar illustrations
+
+Use `start --visual-mode illustrations` for a source-faithful record of the spoken explanation with optional images. Supply timed subtitles when available. The task saves `vision.mode=illustrations` and resumes using that mode. Add `--skip-visuals <user-reason>` when the task explicitly calls for text only.
+
+1. Read the saved transcript in source order and write the full explanation. Keep substantive spoken claims, examples and qualifications. Mark any genuine missing explanation with its source time and reason. Relay the saved vision notice before viewing images.
+2. If choosing images, use `batch` and `vision-run`. Give the selected viewer the saved illustration instruction. A useful image shows a relationship, change or operation discussed in the surrounding prose. For example, a clear change in the spectrum can illustrate a pulse width adjustment even when the display's intermediate number is unreadable. If the illustration's purpose is unclear, choose another or omit it. Use a short GIF when motion helps.
+3. Put each selected image beside its narrated passage. Fill in the [illustrations review report](schemas.md#illustrations-review-report). A zero-image result uses `illustrations: []`. Proceed directly to `validate` and `finalize`. Use `--draft` on both commands when the report marks genuine unresolved speech. Follow the saved naming rules for a new task.
+
+To reopen a previously delivered evidence-mode draft, prepare a reviewed Markdown and the matching illustrations report. The report's `document` is the supplied file's basename. Use the same local links in Markdown and the report, including when the input is a portable copy with adjacent media.
+
+```text
+illustrations-reopen --task-dir <saved-task> --document <reviewed.md> --review-report <review.json> --reason <user-requested-change>
+resume --task-dir <saved-task>
+finalize --task-dir <saved-task>
+```
+
+Prefix each operation with the Skill's pinned `uv run --frozen --project <skill-dir> <skill-dir>/scripts/workflow.py` command. The import checks portable image bytes against saved originals and uses the originals' timestamps. It creates the new edition's paths only after validating the input. Retrying the same import returns the recorded edition. For further edits, use the new document and report paths returned by the command, then validate again. Pass `--draft` to finalize while substantive speech gaps remain. The new edition uses a distinct filename in the original task directory, and the old draft and delivery receipt remain available.
 
 ## Finalization and Recovery
 

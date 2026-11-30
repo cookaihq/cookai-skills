@@ -1,4 +1,4 @@
-# Vision selection and execution
+## Vision selection and execution
 
 Use this reference for every task with enabled visuals. Only the selected route judges images; the main Agent continues orchestration, ASR coordination and writing.
 
@@ -58,6 +58,8 @@ Keep credentials, private connection-file contents, signed links and request rec
 
 ## Execute every dispatch
 
+With saved `vision.mode=illustrations`, use the same route for choosing optional images. Give the viewer the instruction returned by `vision-run`; a batch can return an empty selection. Continue through the [webinar workflow](workflow.md#webinar-illustrations).
+
 All commands use `uv run --frozen --project <skill-dir> <skill-dir>/scripts/workflow.py` followed by the operation below. In PowerShell use one command line or PowerShell continuation, not Bash backslashes.
 
 1. `batch --task-dir <task> [--batch-id batch-0001]` prepares capacity-limited dispatches. Images are not removed to meet capacity. Default limits are 12 images including an optional overview, 20,000,000 encoded bytes, and 60,000 context characters; lower them for an actual service limit. Each dispatch records its parent batch, paths, hashes, PTS, transcript context and prior facts.
@@ -71,6 +73,19 @@ For alternate vision routes the main Agent reads returned observations rather th
 The independent Codex route uses the launch and recovery settings in [configuration.md](configuration.md#独立-agent-启动与恢复). It owns both recovery budgets and disables the custom Codex provider’s nested retries. It recovers a stream by reading the existing response with its ID and cursor. The dispatch records retries, reconnects and any remaining service cooldown. For an exhausted budget, check the existing work using the response ID in the saved dispatch.
 
 API responses are saved privately before interpretation. A timeout/ambiguous write is not automatically replayed. Use `vision-reconcile` to accept a saved parsed response after repairing a local validation issue; an invalid JSON response remains available as `raw_response` for inspection and an evidence-preserving repair. HTTP rejections retain status and full `Retry-After`; a dispatch allows at most three network attempts. Network retries do not reset issue budgets. An optional exact request cap works for the API adapter; an Agent path without reliable internal request metering rejects that cap. Counts marked unknown are not exact bills.
+
+## Recover one interrupted host-agent dispatch
+
+First check the original viewer and saved results. Register a verified complete result from the original viewer with the usual `vision-record`. When the original result is unavailable and the user has selected a dispatch for a fresh viewing session, use the following operations with the same task and dispatch ID.
+
+1. Run `vision-recover --task-dir <task> --dispatch-id <id> --reason <reason>`. Add `--original-agent-id <id>` and repeat `--delivered-frame-id <frame-id>` for any deliveries confirmed by the original session records. The CLI preserves these delivery facts and returns `recovery.attempt_id`. A repeated command returns the same recovery or the completed receipt.
+2. Run `vision-run --task-dir <task> --dispatch-id <id> --attempt-id <attempt>`. Use the returned input. Open a fresh viewing session on the original host with the same model and reasoning effort used by that task. If the context exceeds the task limit, use the capacity command below and repeat `vision-run`.
+3. Before sending any images, run `vision-begin --task-dir <task> --dispatch-id <id> --attempt-id <attempt> --agent-id <new-viewer-id>` using the actual new session ID. Only the caller whose `vision-begin` succeeded may send the input. Have the viewer open every original and any included overview. Along with the usual result arrays, return `attempt_id` from the input and `viewed_frame_ids` listing every original actually opened in this fresh session. An incomplete delivery remains pending.
+4. Save that result privately and run `vision-record --task-dir <task> --dispatch-id <id> --attempt-id <attempt> --agent-id <new-viewer-id> --actual-model <verified-id> --input <result.json>`. Read back with `vision-run --task-dir <task> --dispatch-id <id> --attempt-id <attempt>` and verify the recorded result path and hash. Keep any late original result with its original provenance. After recovery is registered, only the bound recovery result can complete the dispatch.
+
+The original input, image hashes, begin receipt and saved context remain available. Recovery prepares one fresh viewing attempt and adds no resampling rounds. If the fresh session itself is interrupted after `vision-begin`, retrieve its result using the bound session ID.
+
+For an existing task, `vision-context-limit --task-dir <task> --max-context-chars <positive-integer> --reason <reason>` sets the local text limit for dispatch preparation and reconstruction. Use a value the selected route supports. The setting applies to the same task and retains saved dispatch IDs, image budgets, route, model and results. Service payload limits still apply independently. On Windows, use the updated runner for every concurrent writer to the task so each operation acquires the same file lock.
 
 ## Sampling and second pass
 

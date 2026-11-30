@@ -1,4 +1,4 @@
-# Agent-Written JSON Contracts
+## Agent-Written JSON Contracts
 
 The runtime performs strict structural and referential validation. Times are integer milliseconds from the beginning of the source video.
 
@@ -128,6 +128,24 @@ Intervals are half-open `[start_ms, end_ms)`, sorted, adjacent, non-overlapping,
 Every final visual observation and transcript segment must be referenced. Unresolved observations (`uncertain` or `needs_resample`) block full completion. In a draft, give each an `unresolved` interval containing its full time range, exact start time and reason in the Markdown, and `issue_ids` referencing exhausted two-round issues covering that gap (or a genuinely exhausted saved model-call cap). Mark the document visibly `待复核草稿` or `DRAFT`. Missing observation dispatches require an unresolved interval covering the unobserved batch; a localized unreadable detail does not invalidate the already observed remainder. `deliberately_skipped` cannot conceal unreadable content.
 
 When the user explicitly skips visuals, `visual-observations.json` has `status: skipped`, the saved reason and no revisions; no visual artifacts/review records are fabricated. Coverage then cites actual subtitles/speech. A verified no-audio visual task has `transcript.source.kind: no_audio` and `segments: []`.
+
+### Illustrations review report
+
+Write the report to the task's `artifacts.review_report` path. Use `schema_version: 1`, `visual_mode: "illustrations"`, the Markdown filename in `document`, and contiguous `intervals` from 0 to the video duration. Use `represented_in_body` for narrated passages, with the real heading anchor and applicable `transcript_segment_ids`. Include every spoken segment. Use `deliberately_skipped` with a reason for intervals such as silence. For a substantive gap in the explanation, use `unresolved` and put its exact starting time and reason in the visibly labeled draft. Leave the visual observation, media and issue fields absent or empty in these intervals.
+
+Put selected images in `illustrations`.
+
+```json
+[
+  {
+    "path": "assets/frames/frame-000000340000.png",
+    "document_anchor": "#changing-pulse-width",
+    "purpose": "Shows the change in the spectrum discussed in this passage"
+  }
+]
+```
+
+Use the decoded relative path from each inline Markdown image link and the heading of the passage containing that link. Include each selected link once per passage. Use `[]` when the text stands on its own. Validation reads each selected original-resolution PNG or retained GIF and returns its source interval and SHA256 in `validation.illustrations` or the direct `validate` result. Editorial review determines whether the figure supports the passage.
 
 ## Timestamped Plain Text
 

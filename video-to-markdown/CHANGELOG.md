@@ -1,4 +1,16 @@
-# Changelog
+## Changelog
+
+### 4.7.0
+
+- Add a saved illustrations mode for webinars and lectures. Keep spoken coverage complete and choose PNG or GIF illustrations for the relevant passage.
+- Validate the narrated outline and selected media, including timestamps, placement, decoding and fingerprints. Record substantive speech gaps for draft review.
+- Reopen delivered evidence-mode drafts as a new edition of the same task, using reviewed Markdown, the existing transcript and retained original media.
+
+## 4.6.0
+
+- Recover a selected interrupted host-agent dispatch using its original images and route, with a fresh viewer and its own attempt ID. Keep the original receipt and accept a verified result covering every original frame.
+- Set the text context limit directly on an existing schema 4 task. Keep the saved route, dispatch inputs and completed results.
+- Use a Windows filesystem lock across processes opening the same task, including native and isolated writers.
 
 ## 4.5.0 — 2026-11-19
 
