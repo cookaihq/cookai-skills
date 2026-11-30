@@ -23,15 +23,9 @@ else
 fi
 ```
 
-排障时报告可验证的来源。对密钥文件只检查路径、可读性或用 `age-keygen -y` 推导公钥。SOPS 可能同时尝试默认文件、`SOPS_AGE_KEY_FILE`、`SOPS_AGE_KEY` 和已配置的 `SOPS_AGE_KEY_CMD`。命令返回的解密成功并不会指出选中了哪一项。若要证明某个身份独立有效，在隔离进程或目标运行环境中仅提供该身份，并确认没有其他可用接收者的身份。检查生产隔离时，给该进程提供有效的开发身份，对同一生产文件分别验证生产身份成功、开发身份失败。
+排障时报告可验证的来源。对密钥文件只检查路径、可读性或用 `age-keygen -y` 推导公钥。确认当前运行的是原生 SOPS 还是 WSL 内的 SOPS，再给出实际位置。以项目已有来源为先。新建身份的用途和具体保存目标由任务决定。[age 身份来源与默认路径](sops-notes.md#sops-会尝试多个-age-身份来源)
 
-| 原生 SOPS 运行环境 | 默认 age 身份文件 |
-| --- | --- |
-| Windows | `%APPDATA%\sops\age\keys.txt` |
-| macOS | `~/Library/Application Support/sops/age/keys.txt` |
-| Linux 或 WSL | `~/.config/sops/age/keys.txt` |
-
-macOS、Linux 和 WSL 设置了非空 `XDG_CONFIG_HOME` 时改用该目录下的 `sops/age/keys.txt`。WSL 使用发行版内的用户配置。确认当前运行的是原生 SOPS 还是 WSL 内的 SOPS，再给出实际位置。以项目已有来源为先。新建身份的用途和具体保存目标由任务决定。
+检查生产隔离时，在隔离进程中分别只提供生产身份和有效的开发身份，对同一生产文件验证生产身份成功、开发身份失败。
 
 ### 初始化仓库
 
