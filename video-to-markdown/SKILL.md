@@ -1,8 +1,8 @@
 ---
 name: video-to-markdown
 metadata:
-  version: "4.7.0"
-description: v4.7.0｜Turn one local or directly downloadable video into source-faithful Markdown with timestamped speech, screenshots, short GIFs and resumable coverage review. Transcription uses AIhub Audio or Feishu Minutes; supplied subtitles bypass both. Use for 视频转文档、带截图的视频笔记 or video to Markdown. Not for pure ASR, one-off video Q&A, downloading/editing video or automatic publishing.
+  version: "4.8.0"
+description: v4.8.0｜Turn one local or directly downloadable video into source-faithful Markdown with timestamped speech, screenshots, short GIFs and resumable coverage review. Transcription uses AIhub Audio or Feishu Minutes; supplied subtitles bypass both. Use for 视频转文档、带截图的视频笔记 or video to Markdown. Not for pure ASR, one-off video Q&A, downloading/editing video or automatic publishing.
 compatibility: Claude Code, Codex and WorkBuddy are required targets; native model routing depends on actual session capabilities. Requires uv >= 0.8, ffmpeg, ffprobe and a usable vision route unless visuals are explicitly skipped. Cloud transcription uses installed AIhub Audio or user-authorized Lark CLI >=1.0.98,<2. Native Windows uses PowerShell. See README for tested scope.
 ---
 
@@ -18,7 +18,7 @@ Convert one video into a source-faithful GFM document. The main Agent orchestrat
 
 Read [workflow.md](references/workflow.md) before the first run and [schemas.md](references/schemas.md) before writing results. For enabled visuals, read [vision-routing.md](references/vision-routing.md) before selecting or executing a route. For configuration/UI requests, read [configuration.md](references/configuration.md). When transcription is needed, follow [transcription.md](references/transcription.md), including dependency loading, identity confirmation and interrupted-write handling.
 
-When the user wants the full spoken webinar or lecture with optional supporting images, use `start --visual-mode illustrations`. For that mode and for applying it to a delivered draft, follow the [illustrations workflow](references/workflow.md#webinar-illustrations) through finalization. Use the Inspect Every Batch, Perform Adaptive Resampling and Write And Validate sections below for evidence coverage mode.
+When the user wants the full spoken webinar or lecture with optional supporting images, use `start --visual-mode illustrations`. For that mode (10-minute light-sampled batches, two-stage contact-sheet screening plus on-demand original confirmation, and mandatory full-video batch screening coverage) and for applying it to a delivered draft, follow the [illustrations workflow](references/workflow.md#webinar-illustrations) through finalization. Use the Inspect Every Batch, Perform Adaptive Resampling and Write And Validate sections below for evidence coverage mode.
 
 ## Step 0: Check For Updates
 

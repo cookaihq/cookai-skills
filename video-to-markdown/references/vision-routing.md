@@ -58,7 +58,7 @@ Keep credentials, private connection-file contents, signed links and request rec
 
 ## Execute every dispatch
 
-With saved `vision.mode=illustrations`, use the same route for choosing optional images. Give the viewer the instruction returned by `vision-run`; a batch can return an empty selection. Continue through the [webinar workflow](workflow.md#webinar-illustrations).
+With saved `vision.mode=illustrations`, use the same `batch` -> `vision-run` (-> `vision-begin` / `vision-record`) loop for two-stage layered selection across every batch of the video. Give the viewer the exact instruction returned by `vision-run`: Stage 1 (`purpose: screen`) inspects contact sheets only and returns `selected_frame_ids` + `screening_summary` (an empty shortlist completes that batch without extracting originals); Stage 2 (`purpose: confirm`) inspects only the shortlisted `pts_verified` original PNGs and returns `observations` for confirmed illustrations (or `[]` to omit). Continue through the [webinar workflow](workflow.md#webinar-illustrations) until `batch` returns `next_action: write_document`.
 
 All commands use `uv run --frozen --project <skill-dir> <skill-dir>/scripts/workflow.py` followed by the operation below. In PowerShell use one command line or PowerShell continuation, not Bash backslashes.
 

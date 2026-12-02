@@ -192,6 +192,7 @@ def illustration_sources(task_dir: Path, manifest: dict) -> dict[str, dict]:
                 timestamp = frame["pts_ms"]
                 records[path.relative_to(task_dir).as_posix()] = {
                     "start_ms": timestamp, "end_ms": timestamp, "sha256": frame["sha256"], "size_bytes": frame["size_bytes"],
+                    "frame_id": frame["frame_id"],
                 }
     for clip in manifest.get("motion_assets", []):
         clip_path = _safe_relative(task_dir, clip["path"])
@@ -202,8 +203,133 @@ def illustration_sources(task_dir: Path, manifest: dict) -> dict[str, dict]:
     return records
 
 
+def _verify_illustrations_coverage(task_dir: Path, manifest: dict, blockers: list[str]) -> set[str]:
+    from .sampling import ILLUSTRATIONS_PROFILE
+    from .vision import dispatch_input
+
+    confirmed_frame_ids: set[str] = set()
+    visual_state = manifest.get("vision", {})
+    if not visual_state.get("route"):
+        blockers.append("vision method has not been selected")
+    duration = manifest.get("source", {}).get("duration_ms")
+    batches = manifest.get("batches") or []
+    if not batches:
+        blockers.append("illustrations mode with enabled visuals requires prepared batches covering the full video")
+        return confirmed_frame_ids
+    expected_start = 0
+    for summary in batches:
+        batch_id = summary.get("batch_id")
+        start_ms = summary.get("start_ms")
+        end_ms = summary.get("end_ms")
+        if type(start_ms) is not int or type(end_ms) is not int or start_ms >= end_ms or start_ms != expected_start:
+            blockers.append("illustrations batch timeline is incomplete or misaligned: %s" % batch_id)
+        else:
+            expected_start = end_ms
+        if summary.get("status") != "observed":
+            blockers.append(
+                "illustrations batch has not completed visual screening: %s (status=%s)"
+                % (batch_id, summary.get("status"))
+            )
+            continue
+        try:
+            batch_state = state.read_json(task_dir / summary["state_path"])
+        except (KeyError, state.StateError) as exc:
+            blockers.append("cannot read %s batch state: %s" % (batch_id, exc))
+            continue
+        mode_dispatches = [
+            d for d in visual_state.get("dispatches", [])
+            if d.get("batch_id") == batch_id and d.get("visual_mode") == state.ILLUSTRATIONS_MODE
+        ]
+        incomplete_dispatches = [d["dispatch_id"] for d in mode_dispatches if d.get("status") != "complete"]
+        if incomplete_dispatches:
+            blockers.append(
+                "illustrations batch has incomplete vision dispatches: %s (%s)"
+                % (batch_id, ", ".join(incomplete_dispatches))
+            )
+            continue
+        if batch_state.get("sampling_profile") == ILLUSTRATIONS_PROFILE:
+            expected_candidates = {
+                c["frame_id"]
+                for c in batch_state.get("first_pass", {}).get("candidates", [])
+                if isinstance(c, dict) and isinstance(c.get("frame_id"), str)
+            }
+            screen_dispatches = [d for d in mode_dispatches if d.get("purpose") == "screen"]
+            if not screen_dispatches:
+                blockers.append("illustrations batch lacks a completed screening dispatch: %s" % batch_id)
+                continue
+            screened_candidates: set[str] = set()
+            selected_candidates: set[str] = set()
+            for dispatch in screen_dispatches:
+                try:
+                    _, payload = dispatch_input(task_dir, manifest, dispatch["dispatch_id"])
+                    result_path = task_dir / dispatch["result"]
+                    if state.sha256_file(result_path)[0] != dispatch.get("result_sha256"):
+                        raise ReviewError("screening result hash changed")
+                    result_doc = state.read_json(result_path)
+                    if not isinstance(result_doc.get("screening_summary"), str) or not result_doc["screening_summary"].strip():
+                        raise ReviewError("screening result lacks screening_summary")
+                    screened_candidates.update(payload.get("candidate_frame_ids", []))
+                    selected_candidates.update(result_doc.get("selected_frame_ids", []))
+                except (ValueError, OSError, KeyError) as exc:
+                    blockers.append("illustrations screening integrity failed for %s: %s" % (batch_id, exc))
+            if expected_candidates - screened_candidates:
+                blockers.append("illustrations batch has unscreened candidates: %s" % batch_id)
+            if selected_candidates:
+                confirm_dispatches = [d for d in mode_dispatches if d.get("purpose") == "confirm"]
+                confirmed_in_batch: set[str] = set()
+                for dispatch in confirm_dispatches:
+                    try:
+                        _, payload = dispatch_input(task_dir, manifest, dispatch["dispatch_id"])
+                        result_path = task_dir / dispatch["result"]
+                        if state.sha256_file(result_path)[0] != dispatch.get("result_sha256"):
+                            raise ReviewError("confirmation result hash changed")
+                        for frame in payload.get("frames", []):
+                            confirmed_in_batch.add(frame["frame_id"])
+                            confirmed_frame_ids.add(frame["frame_id"])
+                            if frame.get("screened_frame_id"):
+                                confirmed_in_batch.add(frame["screened_frame_id"])
+                    except (ValueError, OSError, KeyError) as exc:
+                        blockers.append("illustrations confirmation integrity failed for %s: %s" % (batch_id, exc))
+                if selected_candidates - confirmed_in_batch:
+                    blockers.append(
+                        "illustrations batch has shortlisted frames without completed original confirmation: %s"
+                        % batch_id
+                    )
+        else:
+            expected_frames = {
+                f["frame_id"]
+                for f in batch_state.get("first_pass", {}).get("frames", [])
+                if isinstance(f, dict) and isinstance(f.get("frame_id"), str)
+            }
+            observe_dispatches = [d for d in mode_dispatches if d.get("purpose") == "observe"]
+            if not observe_dispatches:
+                blockers.append("illustrations batch lacks completed vision dispatches: %s" % batch_id)
+                continue
+            seen_frames: set[str] = set()
+            for dispatch in observe_dispatches:
+                try:
+                    _, payload = dispatch_input(task_dir, manifest, dispatch["dispatch_id"])
+                    result_path = task_dir / dispatch["result"]
+                    if state.sha256_file(result_path)[0] != dispatch.get("result_sha256"):
+                        raise ReviewError("illustration result hash changed")
+                    for frame in payload.get("frames", []):
+                        seen_frames.add(frame["frame_id"])
+                        confirmed_frame_ids.add(frame["frame_id"])
+                except (ValueError, OSError, KeyError) as exc:
+                    blockers.append("illustrations dispatch integrity failed for %s: %s" % (batch_id, exc))
+            if expected_frames - seen_frames:
+                blockers.append("illustrations batch has frames without completed vision dispatches: %s" % batch_id)
+    if type(duration) is int and expected_start != duration:
+        blockers.append(
+            "illustrations batches end at %s ms but source duration is %s ms"
+            % (expected_start, duration)
+        )
+    return confirmed_frame_ids
+
+
 def _verify_illustrations(task_dir: Path, manifest: dict, report: dict, sections: dict[str, str],
-                          spoken_anchors: set[str], markdown_media: set[str], blockers: list[str]) -> list[dict]:
+                          spoken_anchors: set[str], markdown_media: set[str], blockers: list[str],
+                          *, confirmed_frame_ids: set[str] | None = None) -> list[dict]:
     selected = report.get("illustrations")
     if not isinstance(selected, list):
         blockers.append("illustrations must be an array (use [] for a text-only document)")
@@ -237,6 +363,9 @@ def _verify_illustrations(task_dir: Path, manifest: dict, report: dict, sections
             continue
         start, end = original["start_ms"], original["end_ms"]
         gif = file.suffix.lower() == ".gif"
+        unconfirmed = not gif and confirmed_frame_ids is not None and original.get("frame_id") not in confirmed_frame_ids
+        if unconfirmed:
+            blockers.append("illustration original has not been confirmed through the selected vision route: " + path)
         if (type(start) is not int or type(end) is not int or type(duration) is not int
                 or not 0 <= start <= end <= duration or (gif and start == end)):
             blockers.append("illustration has invalid source timing: " + path)
@@ -253,7 +382,14 @@ def _verify_illustrations(task_dir: Path, manifest: dict, report: dict, sections
         except (OSError, ValueError, EOFError, Image.DecompressionBombError) as exc:
             blockers.append("illustration integrity failed for %s: %s" % (path, exc))
             continue
-        confirmed.append({"path": path, "document_anchor": anchor, "purpose": item["purpose"], **original})
+        if unconfirmed:
+            continue
+        confirmed.append({
+            "path": path,
+            "document_anchor": anchor,
+            "purpose": item["purpose"],
+            **{key: original[key] for key in ("start_ms", "end_ms", "sha256", "size_bytes")},
+        })
     embedded = {(anchor, path) for anchor, links in section_links.items() for path in links}
     if embedded != declared or markdown_media != {path for _, path in declared}:
         blockers.append("every embedded illustration must be declared in its narrated section")
@@ -334,6 +470,9 @@ def check_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False,
             blockers.append("skipped visuals require actual subtitle/audio evidence")
     elif not transcript_ids and (transcript_doc.get("source", {}).get("kind") != "no_audio" or manifest.get("asr", {}).get("state") != "skipped_no_audio"):
         blockers.append("empty transcript must have a verified no-audio source state")
+    confirmed_illustration_frames: set[str] | None = None
+    if illustrating and enabled and not manifest.get("illustrations_reopened"):
+        confirmed_illustration_frames = _verify_illustrations_coverage(task_dir, manifest, blockers)
     if enabled and not illustrating:
         from .vision import all_frames, dispatch_input
         for summary in manifest.get("batches", []):
@@ -513,7 +652,20 @@ def check_task(task_dir: Path, manifest: dict, *, allow_draft: bool = False,
             "unexplained visual observations: %s" % ", ".join(sorted(missing_observations))
         )
 
-    selected_media = _verify_illustrations(task_dir, manifest, review_doc, sections, spoken_anchors, markdown_media, blockers) if illustrating else []
+    selected_media = (
+        _verify_illustrations(
+            task_dir,
+            manifest,
+            review_doc,
+            sections,
+            spoken_anchors,
+            markdown_media,
+            blockers,
+            confirmed_frame_ids=confirmed_illustration_frames,
+        )
+        if illustrating
+        else []
+    )
     draft_ready = False
     if allow_draft and gaps:
         if "待复核草稿" not in markdown and "DRAFT" not in markdown:

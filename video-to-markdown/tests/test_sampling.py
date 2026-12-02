@@ -14,6 +14,13 @@ def test_batches_never_exceed_five_minutes():
     ]
 
 
+def test_illustrations_batches_use_ten_minute_windows():
+    batches = sampling.split_batches(7_807_748, batch_ms=sampling.ILLUSTRATIONS_BATCH_MS)
+    assert len(batches) == 14
+    assert batches[0]["start_ms"] == 0 and batches[0]["end_ms"] == 600_000
+    assert batches[-1]["start_ms"] == 7_800_000 and batches[-1]["end_ms"] == 7_807_748
+
+
 def test_contact_sheet_is_a_rendered_image(tmp_path: Path):
     frames = []
     for index in range(2):

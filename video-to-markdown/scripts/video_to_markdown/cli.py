@@ -209,7 +209,12 @@ def _start_prepared(args, task_dir, manifest, private, resolved, source_policy, 
         _print_task(pending_asr, manifest)
         return 0
     _finish_preparation(task_dir, manifest, resolved, source_path)
-    pending = [item["batch_id"] for item in manifest["batches"] if item["status"] == "ready_for_observation"]
+    illustrating = state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE
+    pending = (
+        vision.pending_illustration_batches(manifest)
+        if illustrating
+        else [item["batch_id"] for item in manifest["batches"] if item["status"] == "ready_for_observation"]
+    )
     _print_task(
         {
             "task_dir": str(task_dir),
@@ -334,12 +339,88 @@ def command_batch(args) -> int:
     task_dir, manifest, _ = state.load_task(args.task_dir)
     illustrating = state.visual_mode(manifest) == state.ILLUSTRATIONS_MODE
     batch_id = args.batch_id
-    if illustrating and batch_id is None:
-        pending = vision.pending_illustration_batches(manifest)
-        if not pending:
-            _print({"visual_mode": state.ILLUSTRATIONS_MODE, "dispatches": [], "next_action": "write_document"})
-            return 0
-        batch_id = pending[0]
+    if illustrating:
+        if not manifest.get("vision", {}).get("enabled", True):
+            raise WorkflowError("visual sampling is disabled for this task")
+        if batch_id is None:
+            pending = vision.pending_illustration_batches(manifest)
+            if not pending:
+                _print({"visual_mode": state.ILLUSTRATIONS_MODE, "dispatches": [], "next_action": "write_document"})
+                return 0
+            batch_id = pending[0]
+        summary = next((item for item in manifest.get("batches") or [] if item.get("batch_id") == batch_id), None)
+        if summary is None:
+            raise sampling.SamplingError("no matching batch is ready for observation")
+        if summary.get("status") == "pending":
+            resolved = _resolved_from_manifest(manifest, use_home=False)
+            source_path = media.verify_source(manifest["source"])
+            batch_state = sampling.prepare_illustrations_batch(
+                task_dir=task_dir,
+                manifest=manifest,
+                summary=summary,
+                source=source_path,
+                ffmpeg_bin=resolved.ffmpeg_bin,
+                ffprobe_bin=resolved.ffprobe_bin,
+            )
+        else:
+            summary, batch_state = sampling.load_batch(task_dir, manifest, batch_id)
+        transcript_doc = state.read_json(task_dir / "transcript.json")
+        relevant = []
+        for segment in transcript_doc.get("segments") or []:
+            start_ms = segment.get("start_ms")
+            end_ms = segment.get("end_ms")
+            if start_ms is None or end_ms is None or (
+                start_ms < summary["end_ms"] and end_ms >= summary["start_ms"]
+            ):
+                relevant.append(segment)
+        status = summary.get("status")
+        if status == "ready_for_screening":
+            dispatches = vision.prepare_dispatch(task_dir, manifest, summary["batch_id"], purpose="screen")
+            illustration_stage = "screen"
+            next_action = "execute illustration screening through vision-run"
+        elif status == "awaiting_confirmation":
+            selected_ids = list((batch_state.get("screening") or {}).get("selected_frame_ids") or [])
+            resolved = _resolved_from_manifest(manifest, use_home=False)
+            source_path = media.verify_source(manifest["source"])
+            originals = sampling.extract_illustration_originals(
+                task_dir=task_dir,
+                manifest=manifest,
+                batch_id=summary["batch_id"],
+                frame_ids=selected_ids,
+                source=source_path,
+                ffmpeg_bin=resolved.ffmpeg_bin,
+                ffprobe_bin=resolved.ffprobe_bin,
+            )
+            summary, batch_state = sampling.load_batch(task_dir, manifest, summary["batch_id"])
+            dispatches = vision.prepare_dispatch(
+                task_dir, manifest, summary["batch_id"], purpose="confirm", frames=originals
+            )
+            illustration_stage = "confirm"
+            next_action = "execute original illustration confirmation through vision-run"
+        elif status == "observed":
+            dispatches = [
+                d for d in manifest["vision"]["dispatches"]
+                if d["batch_id"] == summary["batch_id"] and d.get("visual_mode") == state.ILLUSTRATIONS_MODE
+            ]
+            illustration_stage = "observed"
+            next_action = "inspect_batch" if vision.pending_illustration_batches(manifest) else "write_document"
+        else:
+            dispatches = vision.prepare_dispatch(task_dir, manifest, summary["batch_id"], purpose="observe")
+            illustration_stage = "observe"
+            next_action = "execute illustration selection through vision-run"
+        _print(
+            {
+                "task_dir": str(task_dir),
+                "visual_mode": state.ILLUSTRATIONS_MODE,
+                "illustration_stage": illustration_stage,
+                "batch": batch_state,
+                "transcript_segments": relevant,
+                "dispatches": dispatches,
+                "remaining_batches": vision.pending_illustration_batches(manifest),
+                "next_action": next_action,
+            }
+        )
+        return 0
     summary, batch_state = sampling.load_batch(task_dir, manifest, batch_id)
     transcript_doc = state.read_json(task_dir / "transcript.json")
     relevant = []
@@ -356,9 +437,7 @@ def command_batch(args) -> int:
             "batch": batch_state,
             "transcript_segments": relevant,
             "dispatches": vision.prepare_dispatch(task_dir, manifest, summary["batch_id"]),
-            "next_action": ("execute illustration selection through vision-run, or write the narrated document"
-                            if illustrating else "execute each saved vision dispatch with the selected method; reuse one Agent context for this batch"),
-            **({"visual_mode": state.ILLUSTRATIONS_MODE} if illustrating else {}),
+            "next_action": "execute each saved vision dispatch with the selected method; reuse one Agent context for this batch",
         }
     )
     return 0

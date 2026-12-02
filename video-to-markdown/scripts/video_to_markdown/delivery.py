@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from . import paths, review, state
+from . import media, paths, review, state
 
 
 class DeliveryError(ValueError):
@@ -200,7 +200,7 @@ def recover_rename(task_dir: Path) -> Path:
         # Includes frame/contact-sheet paths, managed video and dependency receipts.
         # A replay also repairs JSON files written before an interrupted relocation.
         for entry in task_dir.rglob("*.json"):
-            if entry == task_dir / state.MANIFEST_NAME:
+            if entry in {task_dir / state.MANIFEST_NAME, task_dir / media.FRAME_INDEX_RELATIVE}:
                 continue
             document = state.read_json(entry)
             relocated = _rebase(document, old, new)

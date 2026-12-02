@@ -2,9 +2,13 @@
 
 ### Webinar 和课件讲解
 
-> 请按讲师原来的顺序整理完整讲解。只有能帮读者理解对应段落的画面才配图，模糊的中间读数可以略过。
+> 请按讲师原来的顺序整理完整讲解。全片按批做轻采样总览初筛，只有能帮读者理解对应段落的画面才看原图确认并配图，模糊的中间读数可以略过。
 
-Agent 会用 `--visual-mode illustrations` 保存这个任务的要求。选用的 PNG 和 GIF 会核对来源时间、文件及正文位置。没有合适配图时可以交付纯文字。影响讲解的转写缺项继续按时间标为待复核。
+Agent 会用 `--visual-mode illustrations` 保存这个任务的要求。4.8.0 起：
+
+- **持久化帧索引（所有模式受益）**：视频 PTS 帧索引优先通过 `ffprobe -show_packets` 建立并落盘 `.state/frame-index.json`，后续命令直接复用；遇到缺包时间戳或与解码 `showinfo` 校验不符时自动回退 `-show_frames` 重建，保持原图 `pts_verified` 精度。
+- **课件轻采样去重与两阶段选图**：`illustrations` 模式按 10 分钟分批并在 `batch` 时按需单次轻扫描去重（不提前抽全分辨率原图），先只看总览接触表初筛（`screen`），仅对拟选用的候选帧按需抽取原分辨率 PNG 做原图确认（`confirm`）；不需要配图的批次在初筛后直接完成，跳过原图抽取与二次派发。
+- **全片覆盖硬门禁**：启用画面时，`validate` 与 `finalize` 会校验全片所有批次均已完成初筛（及选中候选的原图确认），并校验选用的 PNG 来自已确认原图。存在未处理的 `pending`、未初筛或未确认批次时会直接阻断，不再误判完成；经全片初筛后确认无需配图仍可交付纯文字（`illustrations: []`）。`evidence` 操作演示模式、schema-4、`--skip-visuals` 与 `illustrations-reopen` 保持兼容。
 
 已有交付草稿时，可以请 Agent 把核对过的讲解稿和配图接续到同一任务。新版使用独立的文稿和交付路径，旧草稿及其回执仍可回查。见[模式和原任务接续命令](references/workflow.md#webinar-illustrations)。
 

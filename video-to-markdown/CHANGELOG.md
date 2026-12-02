@@ -1,5 +1,13 @@
 ## Changelog
 
+### 4.8.0
+
+- Persist the video PTS frame index in `.state/frame-index.json` across CLI invocations for all visual modes, using fast `ffprobe -show_packets` indexing with automatic `-show_frames` fallback when packet timestamps are missing or disagree with decoded `showinfo` verification (`pts_verified` unchanged).
+- Decouple `illustrations` mode from dense `evidence` sampling: split webinars/lectures into 10-minute batches, prepare remaining batches lazily on demand via `batch`, run single-pass lightweight 0.5 Hz thumbnail scanning with perceptual deduplication (64-bit dHash, multi-tile grayscale diff and 60-second anchor, capped at 36 candidates / 3 contact sheets), and avoid upfront full-resolution PNG extraction.
+- Introduce two-stage layered selection on the existing `batch` -> `vision-run` -> `vision-begin` -> `vision-record` loop: Stage 1 (`purpose: screen`) inspects contact sheets only and shortlists `selected_frame_ids` (completing zero-illustration batches directly), and Stage 2 (`purpose: confirm`) extracts `pts_verified` original PNGs only for shortlisted frames and confirms them at full resolution.
+- Enforce a hard full-video batch coverage gate in `validate` and `finalize` for `illustrations` mode with enabled visuals (excluding `--skip-visuals` and `illustrations-reopen` imports): every batch across `[0, duration_ms)` must complete screening and any required original confirmation, and selected PNGs must be confirmed originals. Preserve `evidence` mode, schema 4, `--skip-visuals`, and `illustrations-reopen` compatibility.
+- Windows native validation: 213 Python tests and 13 frontend state tests passed; `skill-schema` (standard and workspace) passed with 0 failures. Real Windows native Codex CLI 0.172.0 (`workspace-write` sandbox with verified sandbox-local runtime copies) discovered `4.8.0`, verified `.state/frame-index.json` (`index_method: "packets"`), confirmed hard `validate` blocking on unscreened/pending batches, completed two-stage `screen` -> `confirm` on `batch-0001` (1 original `pts_verified` PNG) and zero-illustration `screen` on `batch-0002` (0 confirm dispatches, 0 new PNGs), and finished `validate` (`complete: true`), `finalize`, and `resume` (`stage: "complete"`). macOS acceptance remains pending; WorkBuddy testing is excluded per workspace policy; no cloud ASR or remote vision API was called.
+
 ### 4.7.0
 
 - Add a saved illustrations mode for webinars and lectures. Keep spoken coverage complete and choose PNG or GIF illustrations for the relevant passage.

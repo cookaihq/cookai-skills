@@ -82,6 +82,27 @@ For clarity and final screenshot dispatches use checks only:
 
 Every supplied original, including a reference, needs exactly one check. `same_content` refers to the provided reference for clarity work and the cited fact/page for final screenshots. A negative result must state the actual issue. Observation dispatches contain no checks; check dispatches contain no observations.
 
+### Illustrations Screening Input
+
+For `illustrations` Stage 1 (`purpose: screen`) dispatches, inspect only the supplied contact sheets and transcript, and submit:
+
+```json
+{
+  "schema_version": 1,
+  "checks": [],
+  "observations": [],
+  "selected_frame_ids": ["frame-000000033500"],
+  "screening_summary": "Shortlisted one architecture diagram matching the narrated overview."
+}
+```
+
+Rules:
+
+- `checks` and `observations` must be empty arrays.
+- `selected_frame_ids` must contain distinct IDs from the dispatch's `candidate_frame_ids` (use `[]` when no frame in the batch adds clarity).
+- `screening_summary` must be a non-empty string explaining the shortlist or why no illustration is needed for the batch.
+- Stage 2 (`purpose: confirm`) dispatches use the standard `Observation Input` format above on the extracted original-resolution PNGs and allow `observations: []` when none of the shortlisted originals are suitable.
+
 ## Review Report
 
 Write `<task-dir>/review-report.json`:
@@ -145,7 +166,7 @@ Put selected images in `illustrations`.
 ]
 ```
 
-Use the decoded relative path from each inline Markdown image link and the heading of the passage containing that link. Include each selected link once per passage. Use `[]` when the text stands on its own. Validation reads each selected original-resolution PNG or retained GIF and returns its source interval and SHA256 in `validation.illustrations` or the direct `validate` result. Editorial review determines whether the figure supports the passage.
+Use the decoded relative path from each inline Markdown image link and the heading of the passage containing that link. Include each selected link once per passage. Use `[]` when the text stands on its own. When visuals are enabled (and not an `illustrations-reopen` import), validation also requires every batch across `[0, duration_ms)` to have completed visual screening (plus original confirmation for any shortlisted candidates) and requires every selected PNG to come from a confirmed original frame. Validation reads each selected original-resolution PNG or retained GIF and returns its source interval and SHA256 in `validation.illustrations` or the direct `validate` result. Editorial review determines whether the figure supports the passage.
 
 ## Timestamped Plain Text
 

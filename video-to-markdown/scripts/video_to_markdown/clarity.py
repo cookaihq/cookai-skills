@@ -28,9 +28,11 @@ def search(task_dir: Path, manifest: dict, *, batch_id: str, frame_id: str, issu
     source = media.verify_source(manifest["source"])
     frames = []
     seen = set()
+    source_sha256 = manifest.get("source", {}).get("sha256")
     for requested in [reference["pts_ms"], *range(start, end + 1, interval_ms)]:
         frame = media.extract_frame(source, requested_ms=requested, output_dir=task_dir / "assets" / "frames",
-                                    ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+                                    ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin,
+                                    task_dir=task_dir, source_sha256=source_sha256)
         if frame["frame_id"] in seen:
             continue
         seen.add(frame["frame_id"])
