@@ -1,9 +1,9 @@
 ---
 name: sops-setup
-description: v1.1.1｜用 SOPS 和 age 初始化仓库的加密配置、接入已有密钥管理、验证解密及更新接收者。
+description: v1.1.2｜用 SOPS 和 age 初始化仓库的加密配置、接入已有密钥管理、验证解密及更新接收者。
 compatibility: Requires Git and the SOPS CLI. Generating age identities requires age-keygen. Supports native PowerShell or Bash.
 metadata:
-  version: "1.1.1"
+  version: "1.1.2"
 ---
 
 ## SOPS Setup
@@ -48,7 +48,7 @@ Git 安装用原生 PowerShell 运行 `scripts/check_update.ps1`，或用 Bash �
 ### 按任务操作
 
 - **检查现有仓库**。检查配置及文件的加密状态。用户要求验证解密时，用项目已知的无输出探针，或从 [操作指引](references/setup.md#检查已有文件) 选用静默解密命令。以解密退出状态判断实际访问。失败时先区分文件格式、完整性和密钥来源或接收者不匹配。
-- **初始化仓库或首次接入加密配置**。先核对[初始化的执行授权](#初始化的执行授权)。按[初始化](references/setup.md#初始化仓库)补齐项目的 `.gitignore`，写入公开规则和密文，按已选的接收者方案验证各环境解密权限。
+- **初始化仓库或首次接入加密配置**。先核对[初始化的执行授权](#初始化的执行授权)。按[初始化](references/setup.md#初始化仓库)和[配置路径与 Git 忽略规则](references/setup.md#配置路径与-git-忽略规则)补齐项目的 `.gitignore`，写入公开规则和密文，按已选的接收者方案验证各环境解密权限。
 - **新增设备或恢复**。先核对目标密文是否已包含可用的恢复身份。新增设备时把其公钥加入匹配规则，用现有可解密身份执行 `updatekeys`，再由新设备独立验证；恢复身份也须事先写进规则和现有密文，私钥保存在项目与 Git 外。旧设备全部不可用时先用已纳入密文的恢复身份取得访问，不把新公钥写进规则视作已恢复。详见 [多设备与恢复](references/setup.md#多设备与恢复)。
 - **更新接收者或轮换**。先找出文件当前接收者与准备写入的规则。确定能解密的现有身份，再按 [更新接收者](references/setup.md#更新接收者与轮换) 更新实际密文。以新身份验证解密。撤销接收者时单独验证旧身份并判断是否需要轮换数据密钥和原业务凭证。
 
