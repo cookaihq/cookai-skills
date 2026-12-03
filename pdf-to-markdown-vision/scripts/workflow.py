@@ -21,7 +21,7 @@ if hasattr(sys.stderr, "reconfigure"):
 try:
     from _runtime_bootstrap import ensure
     ensure()
-    from pdfvision import config, task
+    from pdfvision import config, list_review, task
     from pdfvision.files import read_json
 except Exception as runtime_error:
     raise SystemExit(report_error(runtime_error))
@@ -48,6 +48,8 @@ def main(argv=None):
         cmd.add_argument("--use-global-config", action="store_true")
 
     cleaning_arguments(start)
+    review_lists = sub.add_parser("review-lists", help="Report rendered list blocks and their source lines")
+    review_lists.add_argument("--input", type=Path, required=True)
     for name in ("config", "profile-save", "default-profile"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--project", type=Path, required=True)
@@ -102,6 +104,8 @@ def main(argv=None):
             result = config.save_profile(args.project.resolve(), args.name, args.input, args.set_default, args.use_global_config)
         elif args.action == "default-profile":
             result = config.save_default(args.project.resolve(), args.profile, args.use_global_config)
+        elif args.action == "review-lists":
+            result = list_review.review_lists(args.input)
         else:
             root = args.task.resolve()
             with task.locked(root):

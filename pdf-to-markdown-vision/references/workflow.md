@@ -1,8 +1,8 @@
-# 工作流与文件契约
+## 工作流与文件契约
 
 所有命令从同一个 `scripts/workflow.py` 入口运行。以 Skill 实体路径构造命令，路径作为独立参数传入；JSON 正文保存为 UTF-8 文件，不在 Shell 中拼接 JSON。每次调用输出一个 JSON 对象，成功退出 0，错误退出 2；错误只表示本步未完成，先读状态再恢复。
 
-## 开始与定位
+### 开始与定位
 
 ```text
 uv run --frozen --project <skill> <skill>/scripts/workflow.py start <PDF路径或URL> --project <已选项目根> --owner <当前会话标识> --vision available
@@ -16,7 +16,7 @@ uv run --frozen --project <skill> <skill>/scripts/workflow.py start <PDF路径�
 
 直链采用 GET，最多 3 次尝试，180 秒总预算、30 秒读写超时、256 MiB 下载上限。完整 Retry-After 超出预算时返回 `retry_at`，Agent 到该时间后再发起，不能提前重试。认证、证书、格式错误分别处理；任何网络失败都不更换转换服务。
 
-## 逐页操作
+### 逐页操作
 
 以下命令补齐 `--task <任务目录> --writer <start/resume返回值>`。writer 标识一次执行归属，不是长期配置。进程锁保护单次写入，writer 保护多次命令之间的宿主工作；不同任务互不影响。
 
@@ -51,9 +51,9 @@ uv run --frozen --project <skill> <skill>/scripts/workflow.py start <PDF路径�
 
 3. 打开返回页目录内的图片检查边界。裁错、漏注释时修订页 JSON 并重提。`fail-page --page 2 --reason "可核实的失败原因"` 保存失败，继续其他独立页。
 
-页组装保留区域内的 Markdown 标记，只以空行连接区域；区域边界本身不保证渲染后列表独立。按 `reading-order` 在页 JSON 的 `markdown` 中表达语义边界。清洗时保留仍适用的列表标记及同组关系，检查组装前后和清洗前后的实际渲染。
+页组装保留区域内的 Markdown 标记，只以空行连接区域；区域边界本身不保证渲染后列表独立。按 `reading-order` 在页 JSON 的 `markdown` 中表达语义边界。清洗时保留仍适用的列表标记及同组关系。
 
-## 清洗与完成
+### 清洗与完成
 
 `finish` 组装本轮目标范围。若返回 `needs-cleaning`，读取返回的 `input_dir/raw.md` 和 `run.cleaning.path`，按 [清洗协议](cleaning.md) 提交清洗后再 `finish`。不要把待清洗当作完成。
 
@@ -63,7 +63,20 @@ uv run --frozen --project <skill> <skill>/scripts/workflow.py start <PDF路径�
 
 只有目标页全部通过且清洗无阻塞才成为 `current_result`。缺页、失败、待复核或清洗失败会产生明确的阶段结果，既有完整结果仍采用。重复内容保留本轮事件，不重复创建内容版本。程序的图片及资源检查只能证明文件完整；Agent 仍须核对语义和关键参数。最终回复给出实际文件链接及完成、失败和待复核范围，不能只说文件已生成。
 
-## 恢复、升级与回退
+### 列表结构核验
+
+对涉及相邻列表的实际 Markdown 运行以下只读命令。输入为 UTF-8 文件，输出包含原文件 SHA-256，以及标准 CommonMark 和审阅页配置（CommonMark、表格扩展、禁用原始 HTML）各自解析出的列表节点。
+
+```text
+uv run --frozen --project <skill> <skill>/scripts/workflow.py review-lists --input <Markdown文件>
+```
+
+`lines` 和 `items` 分别给出列表和直属条目的源码起止行，从 1 开始，含结束行。`parent` 标明容器，`previous_block` 标明同容器内紧邻的前一个块。列表节点由渲染器解析，源码空行本身不能证明分隔。根据条目行号和 `provenance.json` 中相应输出的映射核对源页。预期独立的同型列表应在两个配置中生成同容器的相邻列表块，审阅页使用正常的 HTML 列表间距。同一语义列表应保持一个节点。原标题或正文分隔时核对该原文块仍位于两组之间。`status: ok` 表示解析成功，列表归属由 Agent 对照源页判断。
+
+- 选定清洗时，先检查 `needs-cleaning` 返回的 `input_dir/raw.md`。将准备提交的同一份 `markdown` 存成 UTF-8 候选文件并核验，再用原契约调用 `submit-cleaning`。在 `review` 记录核验事实和具体分组。完成后核对 `raw.md`、`cleaned.md` 和 `document.md`，已经核验的同 SHA-256 文件可沿用同份报告。
+- 无清洗时，检查组装结果中的 `raw.md` 和交付 `document.md`。列表结构与源页判断不符时，按 `resume --redo-pages` 修订涉及的页并重新 `finish`、核验。归属疑义用页 JSON 的 `issues` 保留，清洗语义无法确定时用 `block-cleaning` 保留阶段结果。
+
+### 恢复、升级与回退
 
 先读取 `README.md`、`task.json`，需要时读取对应 `events.jsonl` 条目。以事件为事实依据；状态与概况是可重建摘要。`status --task <目录>` 只读，回报从历史重建的状态。缓存里的页图可重新渲染；证据图与页结果长期保留。
 
