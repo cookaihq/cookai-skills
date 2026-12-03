@@ -31,11 +31,20 @@ def invoke(capsys, *args, code=0):
     return json.loads(output.out)
 
 
-def mock_dependency(monkeypatch, execute):
+def mock_dependency(monkeypatch, execute, *, lark_ready: bool = True):
     from video_to_markdown import external
     def with_version(argv, **kwargs):
-        if argv[0] == "lark-cli" and argv[3:] == ["--version"]:
-            return external.Result(0, "lark-cli version 1.0.98")
+        if argv[0] == "lark-cli":
+            if argv[1:] == ["--version"] or argv[3:] == ["--version"]:
+                return external.Result(0, "lark-cli version 1.0.98")
+            if lark_ready and argv[1:] == ["profile", "list"]:
+                return external.Result(0, json.dumps([{"name": "probe-ready", "appId": "cli_ready", "brand": "feishu"}]))
+            if lark_ready and argv[1:] == ["--profile", "probe-ready", "auth", "status", "--json"]:
+                return external.Result(0, json.dumps({
+                    "appId": "cli_ready",
+                    "brand": "feishu",
+                    "identities": {"user": {"available": True, "openId": "ou_ready", "tokenStatus": "valid"}},
+                }))
         return execute(argv, **kwargs)
     monkeypatch.setattr(external, "execute", with_version)
 
@@ -52,7 +61,8 @@ def test_default_task_requests_aihub_audio_and_keeps_choice_on_resume(tmp_path, 
     assert not (task / "transcript.json").exists()
 
 
-def test_missing_aihub_switches_once_and_feishu_login_pause_survives_resume(tmp_path, video, capsys):
+def test_missing_aihub_switches_once_and_feishu_login_pause_survives_resume(tmp_path, video, capsys, monkeypatch):
+    mock_dependency(monkeypatch, lambda argv, **kwargs: (_ for _ in ()).throw(AssertionError(argv)))
     configuration = tmp_path / ".env.local"
     configuration.write_text("VIDEO_TO_MARKDOWN_ASR_PROVIDER=aihub-audio\n", encoding="utf-8")
     started = invoke(capsys, "start", "--video", video, "--aihub-unavailable")

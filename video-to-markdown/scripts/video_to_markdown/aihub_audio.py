@@ -21,7 +21,13 @@ def _contract_profile(version: str) -> str | None:
         return "legacy-upload"
     if major == 6 and (minor == 5 and patch >= 1 or minor == 6):
         return "local-transcription"
+    if major == 7:
+        return "local-transcription-v7"
     return None
+
+
+def _is_modern(profile: str | None) -> bool:
+    return profile in {"local-transcription", "local-transcription-v7"}
 
 
 def _inside(path_value: str, root: Path) -> Path:
@@ -36,9 +42,17 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
     provider = route["providers"].setdefault("aihub-audio", {})
     has_writes = any(key.startswith("aihub-") for key in private.get("operations", {}))
 
-    def local_failure(reason: str) -> dict:
-        return ({"action": "restore_aihub_dependency", "reason": reason} if has_writes
-                else {"action": "repair_aihub_dependency", "failed": reason})
+    def local_failure(reason: str, *, installed: bool = False, configured: bool = False,
+                      plugin_dir: str | None = None, version_value: str | None = None) -> dict:
+        preflight = {
+            "installed": installed,
+            "configured": configured,
+            "reason": reason,
+            **({"plugin_dir": plugin_dir} if plugin_dir else {}),
+            **({"version": version_value} if version_value else {}),
+        }
+        return ({"action": "restore_aihub_dependency", "reason": reason, "aihub_preflight": preflight} if has_writes
+                else {"action": "repair_aihub_dependency", "failed": reason, "aihub_preflight": preflight})
 
     if options.get("request"):
         if has_writes and options["request"] != provider.get("original_request"):
@@ -46,7 +60,7 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
         provider["original_request"] = options["request"]
         state.save_private(task, private)
     if options.get("aihub_unavailable") and not provider.get("run_record"):
-        return local_failure("aihub_dependency_unavailable")
+        return local_failure("aihub_dependency_unavailable", installed=False, configured=False)
     root_value = options.get("aihub_plugin_dir") or provider.get("plugin_dir")
     if not root_value:
         return {"action": "load_aihub_audio"}
@@ -57,20 +71,19 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
         version = package.get("version", "")
         profile = _contract_profile(version)
         if package.get("name") != "aihub-studio" or not profile or not re.search(r"^name:\s*aihub-audio\s*$", skill, re.M):
-            return local_failure("aihub_dependency_contract_unsupported")
+            return local_failure("aihub_dependency_contract_unsupported", installed=package.get("name") == "aihub-studio",
+                                 configured=False, plugin_dir=str(root), version_value=str(version) if version else None)
     except (OSError, ValueError):
-        return local_failure("aihub_dependency_unavailable")
+        return local_failure("aihub_dependency_unavailable", installed=False, configured=False)
     entry = root / "scripts" / ("aihub.ps1" if os.name == "nt" else "aihub.mjs")
     if not entry.is_file():
-        return local_failure("aihub_dependency_unavailable")
-    if not provider.get("original_request"):
-        return {"action": "record_original_request"}
+        return local_failure("aihub_dependency_unavailable", installed=False, configured=False)
     if provider.get("plugin_dir") and provider["plugin_dir"] != str(root) and provider.get("run_record"):
         previous_version = str(provider.get("version", ""))
-        compatible_replacement = (profile == "local-transcription" and _contract_profile(previous_version) == profile
+        compatible_replacement = (_is_modern(profile) and _contract_profile(previous_version) == profile
                                   and tuple(map(int, version.split("."))) >= tuple(map(int, previous_version.split("."))))
         # Host updates install into a new versioned directory. An explicit
-        # reviewed 6.5/6.6 replacement continues the saved run; cross-contract
+        # reviewed same-contract replacement continues the saved run; cross-contract
         # replacements and downgrades still require restoring its dependency.
         if not options.get("aihub_plugin_dir") or not compatible_replacement:
             return {"action": "restore_aihub_dependency"}
@@ -88,6 +101,19 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
 
     output_dir = task / ".state" / "aihub-audio"
     output_dir.mkdir(exist_ok=True)
+    if not has_writes and not provider.get("run_record"):
+        doctor = external.execute(command("doctor"), cwd=cwd, timeout=30)
+        doctor_value = external.json_output(doctor.stdout)
+        if doctor.returncode or not isinstance(doctor_value, dict) or doctor_value.get("status") != "ok":
+            receipt = task / ".state" / "aihub-doctor.json"
+            state.atomic_write_json(receipt, doctor.record())
+            return {**local_failure("aihub_local_preflight_failed", installed=True, configured=False,
+                                    plugin_dir=str(root), version_value=version),
+                    "dependency_receipt": str(receipt)}
+        if not provider.get("original_request"):
+            return {"action": "record_original_request"}
+    elif not provider.get("original_request"):
+        return {"action": "record_original_request"}
     if provider.get("known_task_recovery"):
         return {"action": "recover_aihub_known_task", "task_id": provider["task_id"], "run_record": provider.get("run_record"),
                 "dependency_command": command("task", "--task-id", provider["task_id"], "--media", "audio", "--output-dir", str(output_dir / "recovery"), "--wait-seconds", "30"),
@@ -122,15 +148,18 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
         legacy_upload = profile == "legacy-upload" or "aihub-upload" in private.get("operations", {})
         if legacy_upload and audio_path.stat().st_size > 20 * 1024 * 1024:
             return {"action": "audio_limit", "failed": "aihub_audio_exceeds_20_mib"}
-        doctor = external.execute(command("doctor"), cwd=cwd, timeout=30)
-        doctor_value = external.json_output(doctor.stdout)
-        if doctor.returncode or not isinstance(doctor_value, dict) or doctor_value.get("status") != "ok":
-            receipt = task / ".state" / "aihub-doctor.json"
-            state.atomic_write_json(receipt, doctor.record())
-            return {**local_failure("aihub_local_preflight_failed"), "dependency_receipt": str(receipt)}
+        if has_writes:
+            doctor = external.execute(command("doctor"), cwd=cwd, timeout=30)
+            doctor_value = external.json_output(doctor.stdout)
+            if doctor.returncode or not isinstance(doctor_value, dict) or doctor_value.get("status") != "ok":
+                receipt = task / ".state" / "aihub-doctor.json"
+                state.atomic_write_json(receipt, doctor.record())
+                return {**local_failure("aihub_local_preflight_failed", installed=True, configured=False,
+                                        plugin_dir=str(root), version_value=version),
+                        "dependency_receipt": str(receipt)}
         audio_input = str(audio_path.resolve())
         if legacy_upload:
-            # Retain an already attempted 1.x upload when loading 6.5 too. Never
+            # Retain an already attempted 1.x upload when loading 6.5/6.6/7.x too. Never
             # bypass a missing/uncertain upload receipt by starting a local run.
             upload_input = task / ".state" / "aihub-upload.json"
             state.atomic_write_json(upload_input, {"path": str(audio_path), "file_name": audio_path.name})
@@ -144,9 +173,13 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
                 return {"action": "submission_unknown"}
             audio_input = upload["url"]
         request_path = task / ".state" / "aihub-request.json"
-        request = {"operation": "audio-transcribe", "inputs": {"audios": [audio_input]},
-                   "original_request": provider["original_request"],
-                   "review_requirements": [{"id": "transcription", "text": "Transcribe all audio faithfully with actual timestamps; preserve original language and speakers. Do not summarize or translate.", "priority": "required"}]}
+        request: dict[str, object] = {
+            "operation": "audio-transcribe",
+            "inputs": {"audios": [audio_input]},
+            "original_request": provider["original_request"],
+        }
+        if profile != "local-transcription-v7":
+            request["review_requirements"] = [{"id": "transcription", "text": "Transcribe all audio faithfully with actual timestamps; preserve original language and speakers. Do not summarize or translate.", "priority": "required"}]
         state.atomic_write_json(request_path, request)
         planned = external.execute(command("plan", "--request-file", str(request_path)), cwd=cwd, timeout=30)
         plan = external.json_output(planned.stdout)
@@ -177,7 +210,7 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
     if status == "persistence_failed" and provider.get("task_id") and profile == "legacy-upload":
         return {"action": "recover_aihub_known_task", "task_id": provider["task_id"], **details,
                 "dependency_command": command("task", "--task-id", provider["task_id"], "--media", "audio", "--output-dir", str(output_dir / "recovery"), "--wait-seconds", "30")}
-    if profile == "local-transcription" and provider.get("run_record"):
+    if _is_modern(profile) and provider.get("run_record"):
         if status == "merge_failed":
             return {"action": "repair_transcript_timing", **details}
         if status in DEFINITE_FAILURES | {"preprocessing_failed", "transcription_failed", "upload_rejected"}:
@@ -190,13 +223,21 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
         return {"action": "confirm_aihub_audio", **details}
     if status != "delivered":
         return {"action": "continue_aihub_audio", **details}
-    check = value.get("result_check") or {}
-    provider["result_check_status"] = check.get("status", "unknown")
-    if check.get("status") != "disabled":
-        provider["user_notice"] = "如果想关闭 AIhub Audio 的结果检查，可以在对话中说‘关闭结果检查’或‘仅本次关闭结果检查’；本流程未替你关闭检查。"
-    state.save_private(task, private)
-    if check.get("status") not in {"matched", "disabled"}:
-        return {"action": "review_aihub_audio", "result_check_status": check.get("status", "unknown"), **details}
+    if profile == "local-transcription-v7":
+        delivery_check = value.get("delivery_check") or {}
+        if delivery_check.get("status"):
+            provider["delivery_check_status"] = delivery_check["status"]
+        state.save_private(task, private)
+        if delivery_check.get("status") in {"mismatched", "unavailable"}:
+            return {"action": "repair_aihub_result", "delivery_check_status": delivery_check["status"], **details}
+    else:
+        check = value.get("result_check") or {}
+        provider["result_check_status"] = check.get("status", "unknown")
+        if check.get("status") != "disabled":
+            provider["user_notice"] = "如果想关闭 AIhub Audio 的结果检查，可以在对话中说‘关闭结果检查’或‘仅本次关闭结果检查’；本流程未替你关闭检查。"
+        state.save_private(task, private)
+        if check.get("status") not in {"matched", "disabled"}:
+            return {"action": "review_aihub_audio", "result_check_status": check.get("status", "unknown"), **details}
     files = value.get("files") or (value.get("result") or {}).get("files") or []
     raw_documents = []
     raw_paths = []
@@ -208,7 +249,7 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
             raw_paths.append(str(path.relative_to(task)))
             if path.suffix.lower() == ".json":
                 raw_documents.append(state.read_json(path))
-            elif profile != "local-transcription" or path.suffix.lower() != ".txt":
+            elif not _is_modern(profile) or path.suffix.lower() != ".txt":
                 return {"action": "repair_aihub_result", **details}
         document = transcript.normalize_aihub_files(raw_documents, model=value.get("model"), language=options.get("language"))
         transcript.apply_timeline(document, manifest)

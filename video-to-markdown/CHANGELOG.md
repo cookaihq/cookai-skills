@@ -1,5 +1,12 @@
 ## Changelog
 
+### 4.9.0
+
+- Support AIhub Studio **7.x** (`local-transcription-v7` contract without external AI `result_check`; checks local deterministic `delivery_check` and omits removed `review_requirements`), while retaining backward compatibility with AIhub Studio `6.5.x`/`6.6.x` (`local-transcription`) and `1.3+` (`legacy-upload`).
+- Pre-check local readiness of `aihub-studio` (installed + `doctor` ok) and `lark-cli` (`>=1.0.98,<2` with an authenticated Feishu profile) before switching providers. When neither is installed and properly configured, pause with `choose_asr_method` (default recommendation: `aihub-api-key` via `aihub-studio`, plus `feishu-minutes` and `other`) instead of blindly falling back to an unconfigured Feishu flow.
+- When the user chooses `other` (`resume --choice other --other-asr-method ... [--other-asr-notes ...]`), create or update a managed `<!-- video-to-markdown:asr-method v1 -->` section in `<project-root>/AGENTS.md` (blocking accidental secrets), reuse that documented method (`use_project_asr_method`) in subsequent runs of the same project, and accept the produced timestamped transcript via `resume --subtitle <path>`.
+- Windows native validation: affected Python regression suites (69 passed), real cross-repo offline CLI integration against `aihub-studio 7.0.0` (7/7 passed), 13 frontend state tests, and `skill-schema` standard validation passed with 0 failures. Real Windows native Codex CLI 0.172.0 (`workspace-write` sandbox with verified sandbox-local `uv`/`ffmpeg`/`ffprobe` copies, session `01a23d19-bedb-7780-aaf1-4d6a489f2b79`) discovered `4.9.0`, verified dual preflight fallback to `choose_asr_method` (default `aihub-api-key`), secret rejection on `--choice other`, managed `AGENTS.md` creation and `use_project_asr_method` reuse, `--subtitle` resume to `writing_document`, and real offline `aihub-studio 7.0.0` transcription (`delivery_check_status: "matched"`, 0 `/llm/` calls). **macOS acceptance remains pending**; WorkBuddy testing is excluded per workspace policy; no real cloud ASR or remote API was called.
+
 ### 4.8.0
 
 - Persist the video PTS frame index in `.state/frame-index.json` across CLI invocations for all visual modes, using fast `ffprobe -show_packets` indexing with automatic `-show_frames` fallback when packet timestamps are missing or disagree with decoded `showinfo` verification (`pts_verified` unchanged).

@@ -1,8 +1,8 @@
 ---
 name: video-to-markdown
 metadata:
-  version: "4.8.0"
-description: v4.8.0｜Turn one local or directly downloadable video into source-faithful Markdown with timestamped speech, screenshots, short GIFs and resumable coverage review. Transcription uses AIhub Audio or Feishu Minutes; supplied subtitles bypass both. Use for 视频转文档、带截图的视频笔记 or video to Markdown. Not for pure ASR, one-off video Q&A, downloading/editing video or automatic publishing.
+  version: "4.9.0"
+description: v4.9.0｜Turn one local or directly downloadable video into source-faithful Markdown with timestamped speech, screenshots, short GIFs and resumable coverage review. Transcription uses AIhub Audio or Feishu Minutes; supplied subtitles bypass both. Use for 视频转文档、带截图的视频笔记 or video to Markdown. Not for pure ASR, one-off video Q&A, downloading/editing video or automatic publishing.
 compatibility: Claude Code, Codex and WorkBuddy are required targets; native model routing depends on actual session capabilities. Requires uv >= 0.8, ffmpeg, ffprobe and a usable vision route unless visuals are explicitly skipped. Cloud transcription uses installed AIhub Audio or user-authorized Lark CLI >=1.0.98,<2. Native Windows uses PowerShell. See README for tested scope.
 ---
 
@@ -50,7 +50,7 @@ Useful options:
 - `--project-root <directory>` overrides only default output placement. It does not change where configuration is read.
 - `--use-local-key` authorizes this run to read `~/.config/video-to-markdown/.env`.
 - `--language <code>` records the requested source language hint. Translation is not implied.
-- `--provider aihub-audio|feishu-minutes` selects this task; `--only-provider` forbids switching to the other platform.
+- `--provider aihub-audio|feishu-minutes` selects this task; `--only-provider` forbids switching to the other platform. Without `--subtitle` or an explicit provider, `video-to-markdown` first checks whether `aihub-studio` is installed and configured, then checks `lark-cli`; if neither is installed and configured, it pauses with `choose_asr_method` (defaulting to providing an AIhubmax API key via `aihub-studio`) or reuses an already documented method from the current project's `AGENTS.md`. If the user chooses another method, record it directly into `<project-root>/AGENTS.md` via `resume --choice other --other-asr-method ...` (never writing secrets) and supply its timestamped transcript via `--subtitle`.
 - `--no-global-config` disables global business configuration for this task and the AIhub dependency. It is preserved on resume.
 - `--skip-visuals <user-reason>` implements an explicit statement that the picture is irrelevant. Skip model choice, frame extraction, visual Agents, screenshots/GIFs and visual review; use valid subtitles or speech. Do not sample to second-guess that instruction. Without either source, report missing content.
 - `--vision-method` / `--vision-model` or `--vision-config <private-route.json>` selects only this task. Without a fixed choice, show all four methods and obtainable models together in one question; then collect missing connection details. No mode-first question. Silence is not a model choice.

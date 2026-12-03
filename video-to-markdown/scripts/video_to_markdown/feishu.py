@@ -58,6 +58,47 @@ def read(argv: list[str], *, cwd: Path, deadline: float, journal: dict | None = 
     return result
 
 
+def probe_ready(*, cwd: Path, resolved: config.ResolvedConfig) -> dict:
+    """Read-only check whether lark-cli >=1.0.98,<2 is installed and has an authenticated Feishu profile."""
+    version_result = external.execute(["lark-cli", "--version"], cwd=cwd, timeout=10)
+    if version_result.missing:
+        return {"installed": False, "configured": False, "reason": "lark_cli_missing"}
+    version = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", version_result.stdout + version_result.stderr)
+    if version_result.returncode or not version or not (1, 0, 98) <= tuple(map(int, version.groups())) < (2, 0, 0):
+        return {"installed": True, "configured": False, "reason": "lark_cli_version_unsupported"}
+    profiles_result = external.execute(["lark-cli", "profile", "list"], cwd=cwd, timeout=10)
+    if profiles_result.missing:
+        return {"installed": False, "configured": False, "reason": "lark_cli_missing"}
+    profiles = external.json_output(profiles_result.stdout)
+    if profiles_result.returncode or not isinstance(profiles, list):
+        return {"installed": True, "configured": False, "reason": "lark_cli_not_configured", "version": version.group(0)}
+    feishu_profiles = [p for p in profiles if isinstance(p, dict) and p.get("name") and p.get("brand") == "feishu"]
+    if not feishu_profiles:
+        return {"installed": True, "configured": False, "reason": "lark_cli_no_feishu_profile", "version": version.group(0)}
+    identity = resolved.feishu_identity
+    if identity and identity.get("profile"):
+        candidates = [p for p in feishu_profiles if p.get("name") == identity["profile"]]
+        if len(candidates) != 1:
+            return {"installed": True, "configured": False, "reason": "lark_cli_profile_mismatch", "version": version.group(0)}
+    else:
+        candidates = feishu_profiles
+    for candidate in candidates:
+        name = candidate["name"]
+        auth_result = external.execute(["lark-cli", "--profile", name, "auth", "status", "--json"], cwd=cwd, timeout=10)
+        auth = external.json_output(auth_result.stdout)
+        if auth_result.returncode or not isinstance(auth, dict) or auth.get("brand") != "feishu":
+            continue
+        user = (auth.get("identities") or {}).get("user") or {}
+        if not user.get("available") or not user.get("openId") or user.get("tokenStatus") not in {"valid", "needs_refresh"}:
+            continue
+        if identity and identity.get("app_id") and (candidate.get("appId") != identity["app_id"] or auth.get("appId") != identity["app_id"]):
+            continue
+        if identity and identity.get("user_open_id") and user.get("openId") != identity["user_open_id"]:
+            continue
+        return {"installed": True, "configured": True, "version": version.group(0), "profile": name}
+    return {"installed": True, "configured": False, "reason": "lark_cli_not_authenticated", "version": version.group(0)}
+
+
 def reconcile(task: Path, private: dict) -> dict | None:
     route = private["transcription"]
     provider = route["providers"].setdefault("feishu-minutes", {})

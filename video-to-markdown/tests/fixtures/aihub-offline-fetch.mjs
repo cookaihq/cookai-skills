@@ -13,6 +13,28 @@ globalThis.fetch = async (input, options = {}) => {
   else if (url.pathname === '/e/v1/configs/llm_generations_models') {
     result = { data: [{ id: 'gemini-4-hydrogen', capabilities: ['audio'] }] };
   }
+  else if (url.pathname === '/v3/task/submit') {
+    const chunks = [];
+    if (options.body && typeof options.body[Symbol.asyncIterator] === 'function') {
+      for await (const chunk of options.body) chunks.push(Buffer.from(chunk));
+    }
+    const raw = Buffer.concat(chunks);
+    const text = raw.toString('latin1');
+    const nameMatch = /name="file_name"\r\n\r\n([^\r\n]+)/.exec(text);
+    const fileStart = text.indexOf('Content-Type: application/octet-stream\r\n\r\n');
+    let size = 0;
+    if (fileStart >= 0) {
+      const dataStart = fileStart + 'Content-Type: application/octet-stream\r\n\r\n'.length;
+      const boundaryEnd = text.lastIndexOf('\r\n--');
+      size = boundaryEnd > dataStart ? boundaryEnd - dataStart : 0;
+    }
+    if (process.env.VTM_FIXTURE_SCENARIO === 'upload-unknown') {
+      result = { error: { code: 'uncertain' } }; status = 503;
+    } else {
+      result = { id: 'synthetic-file-v3', size, filename: nameMatch ? nameMatch[1] : 'audio.mp3',
+        url: 'https://api.aihubmax.com/fixture-audio', created: 0, expires_at: 86400 };
+    }
+  }
   else if (url.pathname === '/e/v1/files/upload/base64') {
     if (!process.env.VTM_FIXTURE_REVIEW_MODE && body.auto_cleanup !== false) throw new Error('Fixture expected retained ASR upload');
     if (process.env.VTM_FIXTURE_SCENARIO === 'upload-unknown') {

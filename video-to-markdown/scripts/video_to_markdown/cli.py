@@ -299,15 +299,21 @@ def command_resume(args) -> int:
         )
         return 0 if validation["complete"] else 1
     if not (task_dir / "transcript.json").exists():
+        saved_subtitle = (manifest.get("transcript_source") or {}).get("path")
+        route_provider = private.get("transcription", {}).get("provider")
+        resume_options = vars(args)
+        if args.subtitle and not saved_subtitle:
+            if route_provider not in {"unselected", "other"} and args.choice != "other":
+                raise WorkflowError("supplying --subtitle on resume is only allowed when selecting or using another ASR method before cloud submission")
         pending_asr = _prepare_transcript(
             task_dir=task_dir,
             manifest=manifest,
             private=private,
             resolved=resolved,
             source_path=source_path,
-            subtitle=(manifest.get("transcript_source") or {}).get("path"),
+            subtitle=saved_subtitle,
             language=manifest.get("settings", {}).get("language"),
-            options=vars(args),
+            options=resume_options,
         )
         if pending_asr:
             _print_task(pending_asr, manifest)
@@ -629,6 +635,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     resume = subparsers.add_parser("resume")
     resume.add_argument("--task-dir", required=True)
+    resume.add_argument("--subtitle", help="timestamped SRT/VTT/transcript produced by an alternative ASR method")
+    resume.add_argument("--other-asr-method", help="name/description of the chosen alternative ASR method (recorded to project AGENTS.md)")
+    resume.add_argument("--other-asr-notes", help="workflow/output details for the chosen alternative ASR method (no secrets)")
     resume.add_argument("--use-local-key", action="store_true")
     resume.set_defaults(handler=command_resume)
 
@@ -651,7 +660,7 @@ def build_parser() -> argparse.ArgumentParser:
         operation.add_argument("--aihub-unavailable", action="store_true", help="host verified that AIhub Audio is unavailable")
         operation.add_argument("--aihub-plugin-dir", help="actual installed Plugin root, after the host loads AIhub Audio")
         operation.add_argument("--no-global-config", action="store_true")
-        operation.add_argument("--choice", choices=("aihub-once", "aihub-default", "pause", "continue"))
+        operation.add_argument("--choice", choices=("aihub-once", "aihub-default", "aihub-api-key", "feishu-minutes", "other", "pause", "continue"))
         operation.add_argument("--feishu-profile")
         operation.add_argument("--confirm-feishu-identity")
         operation.add_argument("--save-feishu-identity", action="store_true")

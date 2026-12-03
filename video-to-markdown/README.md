@@ -71,12 +71,20 @@ Key 输入留空会保留已保存值，输入替换值后再清空也会取消�
 
 ## 转写方式与配置
 
-有现成 SRT、VTT 或带起止时间的文字稿时直接使用，不上传音频。没有字幕时，两个选项并行提供：
+有现成 SRT、VTT 或带起止时间的文字稿时直接使用，不上传音频。没有字幕时，按以下顺序先做本机就绪检查：
+
+1. **优先检测 `aihub-studio`**：已安装且配置通过时直接使用 AIhub Audio（同时支持 AIhub Studio `7.x` 无外部结果检查合同与 `6.5/6.6`、`1.x` 兼容合同）。
+2. **其次检测 `lark-cli`**：若 `aihub-studio` 未安装或未正确配置，检查本机是否已安装 `lark-cli >=1.0.98,<2` 且已有已登录的飞书账号；就绪时自动使用飞书妙记。
+3. **两者都未安装并正确配置时，先让你选择**：默认推荐提供 AIhubmax 的 API Key（已装 `aihub-studio` 则直接打开配置中心填 Key，未装则引导安装 `aihub-studio` 并配置 Key）；也可以选择改用飞书妙记，或选择其他语音转文字方式。
+4. **选择其他方式会记录到当前项目 `AGENTS.md`**：自动在当前项目根目录新建或更新 `AGENTS.md` 中的语音转文字方式说明（绝不写入 API Key / 密钥），同项目后续任务直接沿用；按选定方式生成带时间戳的字幕/文稿后交给 `video-to-markdown` 继续整理即可。
 
 | 选项 | 用途和准备 |
 |---|---|
-| AIhub Audio（内置默认） | 安装 AIhub Studio 中的 AIhub Audio Skill，由它管理 AIhub 凭证、模型和结果检查。 |
+| 提供 AIhubmax API Key（默认推荐） | 通过 AIhub Studio 的 AIhub Audio 执行转写，由 `aihub-studio` 管理凭证与大文件分段。 |
 | 飞书妙记 | 安装官方 Lark CLI，选择飞书账号并由本人完成登录授权；需要云盘上传、妙记创建和导出权限及可用额度。 |
+| 其他语音转文字方式 | 使用你指定的外部 ASR 服务、工具或字幕流程生成带时间戳文稿并接入；选择后直接记录到当前项目的 `AGENTS.md`。 |
+
+4.9.0 已通过 Windows 原生 Codex 0.172.0 工作区沙箱实测验收（含双重预检缺失进入 `choose_asr_method`、`other` 写入项目 `AGENTS.md` 与密钥拦截、`--subtitle` 续跑、同项目复用 `use_project_asr_method`，以及对接 `aihub-studio 7.0.0` 的 `local-transcription-v7` 离线联调与 `delivery_check_status: matched`、0 次 `/llm/` 请求）；按 2026-12-02 规则不使用 WorkBuddy 测试，**macOS 待验**，未调用真实云端转写。
 
 AIhub Audio 缺失、缺配置或开始任务前检查失败时，会说明原因并尝试将**本次任务**转到飞书。首次飞书授权会暂停等待你完成。它不会因此修改以后任务的默认选项。已有 AIhub 任务、部分转写、下载失败、等待结果检查或提交结果不明时，继续保留原任务。
 
