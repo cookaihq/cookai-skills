@@ -32,9 +32,17 @@ class Server(ThreadingHTTPServer):
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.public_origin = public_origin or self.origin
         parsed = urlsplit(self.public_origin)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
+        try:
+            _ = parsed.port
+        except ValueError:
             self.server_close()
-            raise ValueError("Public origin must be an exact http(s) origin without a path")
+            raise ValueError("Public origin has an invalid port") from None
+        if (parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname
+                or parsed.path or parsed.query or parsed.fragment
+                or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
+                or self.public_origin != f"{parsed.scheme}://{parsed.netloc}"):
+            self.server_close()
+            raise ValueError("Public origin must be an exact http(s) origin without a path or credentials")
         self.origins = {self.origin, self.public_origin}
         self.instance = secrets.token_hex(16)
         self.token, self.cookie, self.csrf = (secrets.token_urlsafe(32) for _ in range(3))

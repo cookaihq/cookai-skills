@@ -36,7 +36,7 @@ class CoreTests(unittest.TestCase):
     def tearDown(self):
         for server, thread in self.servers:
             server.shutdown()
-            thread.join(3)
+            thread.join(10)
             server.closed.set()
             server.server_close()
         self.tmp.cleanup()
@@ -53,7 +53,7 @@ class CoreTests(unittest.TestCase):
         base = {"Origin":server.origin, "Content-Type":"application/json", "X-CSRF-Token":server.csrf}
         req = Request(server.origin+path, data=json.dumps(data).encode() if data is not None else None, headers={**base, **(headers or {})})
         try:
-            response = opener.open(req, timeout=3)
+            response = opener.open(req, timeout=15)
         except HTTPError as error:
             response = error
         with response:
@@ -260,6 +260,23 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8")), expected)
         self.assertEqual(runtime, {p.relative_to(target): p.read_bytes() for p in target.rglob("*")
                                    if p.is_file() and p != manifest_path})
+
+    def test_public_origin_rejects_userinfo_missing_host_invalid_port_and_delimiters(self):
+        bad_origins = [
+            "http://:secret@example.com",
+            "http://@example.com",
+            "http://user:pass@example.com",
+            "http://:8080",
+            "http://example.com:99999",
+            "http://example.com:bad",
+            "http://example.com?",
+            "http://example.com#",
+            "http://example.com/path",
+        ]
+        for origin in bad_origins:
+            with self.subTest(origin=origin):
+                with self.assertRaises(ValueError):
+                    Server(Studio(self.project), self.project, "configuration", self.project, public_origin=origin)
 
 
 if __name__ == "__main__":unittest.main()

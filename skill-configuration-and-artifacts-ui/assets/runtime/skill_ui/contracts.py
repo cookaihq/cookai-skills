@@ -86,7 +86,7 @@ def public_config(snapshot):
     result["fields"] = []
     allowed = ("id", "config_key", "label", "type", "sensitive", "required", "advanced", "readonly", "active", "group", "help",
                "choices", "choice_labels", "depends_on", "targets", "effect", "edit_revision",
-               "directory_scope", "default", "anchor", "dependencies", "atomic_group")
+               "directory_scope", "default", "anchor", "dependencies", "atomic_group", "allow_empty")
     for field in snapshot["fields"]:
         item = {k: field[k] for k in allowed if k in field}
         def public_value(record, keys):

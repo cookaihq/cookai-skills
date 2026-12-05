@@ -39,7 +39,7 @@ cookaihq 维护的 Agent Skill 集合 —— 每个 skill 是一份遵循 [agent
 | pdf-to-markdown-vision | 1.1.1 | [pdf-to-markdown-vision/v1.1.1](https://github.com/cookaihq/cookai-skills/releases/tag/pdf-to-markdown-vision%2Fv1.1.1) |
 | redskill-download | 1.0.0 | [redskill-download/v1.0.0](https://github.com/cookaihq/cookai-skills/releases/tag/redskill-download%2Fv1.0.0) |
 | s3-upload | 1.3.0 | [s3-upload/v1.3.0](https://github.com/cookaihq/cookai-skills/releases/tag/s3-upload%2Fv1.3.0) |
-| skill-configuration-and-artifacts-ui | 3.0.0 | [skill-configuration-and-artifacts-ui/v3.0.0](https://github.com/cookaihq/cookai-skills/releases/tag/skill-configuration-and-artifacts-ui%2Fv3.0.0) |
+| skill-configuration-and-artifacts-ui | 3.0.1 | [skill-configuration-and-artifacts-ui/v3.0.1](https://github.com/cookaihq/cookai-skills/releases/tag/skill-configuration-and-artifacts-ui%2Fv3.0.1) |
 | sops-setup | 1.1.2 | [sops-setup/v1.1.2](https://github.com/cookaihq/cookai-skills/releases/tag/sops-setup%2Fv1.1.2) |
 | video-to-markdown | 4.9.0 | [video-to-markdown/v4.9.0](https://github.com/cookaihq/cookai-skills/releases/tag/video-to-markdown%2Fv4.9.0) |
 <!-- release-table:end -->

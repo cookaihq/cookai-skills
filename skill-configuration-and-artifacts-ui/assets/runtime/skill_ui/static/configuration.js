@@ -2,6 +2,21 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const scopeNames = {global:'全局', project:'此项目'};
 const sourceStatuses = {effective:'当前使用', shadowed:'此项目未使用这份设置', empty:'未填写，使用其他位置的设置', missing:'这里还没有设置这一项', skipped:'本次未使用', error:'暂时无法读取'};
 const includesField = (only,id) => !only || (Array.isArray(only)?only.includes(id):only===id);
+const canEmptyField = f => typeof f?.allow_empty === 'boolean' ? f.allow_empty : (f?.type === 'text' && !f?.required);
+function newRequestId() {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID().replaceAll('-', '');
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  }
+  const ts = Date.now().toString(16).padStart(12, '0').slice(-12);
+  let rand = '';
+  while (rand.length < 20) rand += Math.floor(Math.random() * 16).toString(16);
+  return ts + rand;
+}
 
 export class Configuration {
   constructor({root,api,render,reload,toast}) {
@@ -296,6 +311,7 @@ Configuration.prototype.save = async function() {
   this.fileRemoval=null;
   this.invalidate();this.busy=true;this.error='';this.render();
   let writing=false;
+  this.saveRequestId=null;
   try {
     // Recheck the current draft before committing independent groups.
     const checked=await this.api('/api/preview',{revision,changes});
@@ -308,8 +324,8 @@ Configuration.prototype.save = async function() {
       const expected=checked.config.fields.find(field=>field.id===id)?.edit_revision;
       if(expected)(this.pendingSwitchRevisions??={})[id]=expected;
     }
+    this.saveRequestId=newRequestId();
     writing=true;
-    this.saveRequestId=crypto.randomUUID().replaceAll('-','');
     const result=await this.api('/api/save',{revision,changes,request_id:this.saveRequestId});
     const consumed=new Set(result.config.field_results?Object.entries(result.config.field_results).filter(([,outcome])=>outcome.status==='saved').map(([id])=>id):[...Object.values(changes.files).flatMap(c=>Object.keys(c)),...Object.keys(changes.switches)]);
     for(const id of consumed){this.clearDraft(id);delete this.fieldTargets[id];}
@@ -423,7 +439,8 @@ Configuration.prototype.onClick = async function(event) {
     return;
   }
   if(action==='empty-file') {
-    if(!this.targets(this.field(id)).some(l=>l.id===layer))return;
+    const f=this.field(id);
+    if(!f||!canEmptyField(f)||!this.targets(f).some(l=>l.id===layer))return;
     this.savedRevealed={};this.revealed={};
     this.fieldTargets[id]=layer;
     ((this.fileEdits??={})[layer]??=new Set()).add(id);
@@ -592,7 +609,7 @@ function sourceInfoHTML(f) {
   const canCopy=!this.changes()[f.id]&&layer!==f.effective.source&&operations&&['effective','shadowed'].includes(row.status)&&(f.sensitive||JSON.stringify(row.value)!==JSON.stringify(f.effective.value));
   return `<div class="source-inline-head"><strong>${l.scope==='project'?'项目设置':'全局设置'}</strong><div class="source-inline-controls"><span>按优先顺序排列</span><button type="button" data-config="close-source" data-id="${esc(f.id)}" aria-label="收起${esc(f.label)}的文件详情" ${disabled}>收起详情</button></div></div><div class="inline-files">${files.map(file=>{
     const r=this.row(f,file.id);return `<button type="button" class="inline-file ${file.id===layer?'is-inspected':''}" data-config="inspect-file" data-id="${esc(f.id)}" data-layer="${esc(file.id)}" aria-pressed="${file.id===layer}" ${disabled}><span class="inline-file-label"><span>${esc(file.name.replace(/^(项目|全局) · /,''))}</span>${file.id===layer?`<code class="source-inline-path">${esc(file.path)}</code>`:''}</span><small>${file.id===f.effective.source?'✓ 当前生效':file.exists===false?'未创建':esc(sourceStatuses[r.status]||'未设置')}</small></button>`;
-  }).join('')}</div><div class="source-inline-body"><div class="source-inline-value"><span>这里保存的内容</span><code>${esc(value)}</code></div><div class="source-inline-actions">${f.sensitive&&row.configured?`<button type="button" id="source-reveal-${esc(f.id)}" data-config="reveal-saved" data-id="${esc(f.id)}" data-layer="${esc(layer)}" ${disabled}>${revealed?'隐藏':'显示'}密钥</button>`:''}${operations?`<span class="file-delete-control"><button type="button" id="source-clear-${esc(f.id)}" data-config="clear-file" data-id="${esc(f.id)}" data-layer="${esc(layer)}" aria-haspopup="dialog" aria-expanded="${this.fileRemoval?.id===f.id&&this.fileRemoval.target===layer}" ${editDisabled}>删除这项设置</button>${fileRemovalHTML.call(this,f,layer)}</span><button type="button" id="source-empty-${esc(f.id)}" data-config="empty-file" data-id="${esc(f.id)}" data-layer="${esc(layer)}" ${editDisabled}>清空内容</button>`:''}</div></div><p class="source-inline-help">${esc(l.scope_label)}</p>${layer!==f.effective.source&&this.targets(f).some(t=>t.id===layer)?`<p class="source-inline-help">${upper.length?`保存后将清除 ${upper.length} 处优先位置的这一项设置：${upper.map(file=>esc(file.name)).join('、')}。这些原值不会自动恢复；其他项与更低位置保留。`:'使用此处会保留其他位置已有的设置。'}</p>`:''}${canCopy?`<div class="copy-current-option"><span>将输入框中的当前内容暂存到这里：</span><button type="button" data-config="apply-field" data-id="${esc(f.id)}" data-layer="${esc(layer)}" data-mode="input" ${this.busy||this.uncertain?'disabled':''}>暂存此项切换</button></div>`:''}${row.message?`<p class="source-inline-message ${row.status==='error'?'error':''}">${esc(row.message)}</p>`:''}`;
+  }).join('')}</div><div class="source-inline-body"><div class="source-inline-value"><span>这里保存的内容</span><code>${esc(value)}</code></div><div class="source-inline-actions">${f.sensitive&&row.configured?`<button type="button" id="source-reveal-${esc(f.id)}" data-config="reveal-saved" data-id="${esc(f.id)}" data-layer="${esc(layer)}" ${disabled}>${revealed?'隐藏':'显示'}密钥</button>`:''}${operations?`<span class="file-delete-control"><button type="button" id="source-clear-${esc(f.id)}" data-config="clear-file" data-id="${esc(f.id)}" data-layer="${esc(layer)}" aria-haspopup="dialog" aria-expanded="${this.fileRemoval?.id===f.id&&this.fileRemoval.target===layer}" ${editDisabled}>删除这项设置</button>${fileRemovalHTML.call(this,f,layer)}</span>${canEmptyField(f)?`<button type="button" id="source-empty-${esc(f.id)}" data-config="empty-file" data-id="${esc(f.id)}" data-layer="${esc(layer)}" ${editDisabled}>清空内容</button>`:''}`:''}</div></div><p class="source-inline-help">${esc(l.scope_label)}</p>${layer!==f.effective.source&&this.targets(f).some(t=>t.id===layer)?`<p class="source-inline-help">${upper.length?`保存后将清除 ${upper.length} 处优先位置的这一项设置：${upper.map(file=>esc(file.name)).join('、')}。这些原值不会自动恢复；其他项与更低位置保留。`:'使用此处会保留其他位置已有的设置。'}</p>`:''}${canCopy?`<div class="copy-current-option"><span>将输入框中的当前内容暂存到这里：</span><button type="button" data-config="apply-field" data-id="${esc(f.id)}" data-layer="${esc(layer)}" data-mode="input" ${this.busy||this.uncertain?'disabled':''}>暂存此项切换</button></div>`:''}${row.message?`<p class="source-inline-message ${row.status==='error'?'error':''}">${esc(row.message)}</p>`:''}`;
 }
 function positionFileRemoval() {
   const removal=this.fileRemoval;if(!removal)return;

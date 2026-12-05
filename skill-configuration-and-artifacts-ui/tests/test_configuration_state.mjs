@@ -96,3 +96,68 @@ test('directory previews bind full drafts and expire on edits',()=>{
   assert.deepEqual(ui.payload().preview_tokens,{b:'candidate-1'});assert.equal(ui.payload('b').preview_tokens,undefined);
   ui.stage('b',{op:'set',value:'edit again'});assert.equal(ui.payload().preview_tokens,undefined);
 });
+
+test('non-secure HTTP origin without crypto.randomUUID falls back to getRandomValues and never locks uncertain before save',async()=>{
+  const originalDescriptor=Object.getOwnPropertyDescriptor(globalThis,'crypto');
+  const requests=[];
+  const saved=snapshot();saved.field_results={a:{status:'saved'}};
+  Object.defineProperty(globalThis,'crypto',{
+    configurable:true,
+    value:{getRandomValues(arr){for(let i=0;i<arr.length;i++)arr[i]=(i*17+3)&0xff;return arr;}},
+  });
+  try{
+    const ui=fixture(async(path,request)=>{requests.push([path,request]);return{status:'saved',config:path==='/api/save'?saved:snapshot()};});
+    ui.stage('a',{op:'set',value:'lan-value'});ready(ui,['a']);
+    const result=await ui.save();
+    assert.equal(result.saved,true);assert.equal(ui.uncertain,false);
+    const saveCall=requests.find(([path])=>path==='/api/save');
+    assert.match(saveCall[1].request_id,/^[0-9a-f]{32}$/);
+    Object.defineProperty(globalThis,'crypto',{
+      configurable:true,
+      value:{getRandomValues(){throw new Error('rng failed');}},
+    });
+    const ui2=fixture(async()=>({config:snapshot()}));
+    ui2.stage('a',{op:'set',value:'another'});ready(ui2,['a']);
+    await ui2.save();
+    assert.equal(ui2.uncertain,false);
+    assert.equal(ui2.saveRequestId,null);
+  } finally {
+    if(originalDescriptor)Object.defineProperty(globalThis,'crypto',originalDescriptor);
+  }
+});
+
+test('empty-file button and action respect allow_empty and field types',async()=>{
+  const state=snapshot();
+  state.fields[0].allow_empty=true;
+  state.fields[1].allow_empty=false;
+  const nodes=new Map();
+  const stub=()=>({hidden:false,disabled:false,innerHTML:'',textContent:'',contains(){return false;},setAttribute(){},closest(){return{querySelector(){return null;}};},querySelector(){return null;},classList:{toggle(){}}});
+  const prevGet=globalThis.document.getElementById;
+  const prevQs=globalThis.document.querySelector;
+  globalThis.document.getElementById=id=>{
+    if(!nodes.has(id))nodes.set(id,stub());
+    return nodes.get(id);
+  };
+  globalThis.document.querySelector=()=>null;
+  try{
+    const ui=new Configuration({root:{addEventListener(){},querySelectorAll(){return[];}},api:async()=>({config:state}),render(){},reload(){},toast(){}});
+    ui.rerender=()=>{ui.paint();};ui.queuePreview=function(){this.invalidate();};ui.set(state);
+    ui.inspectedScopes={a:'project',b:'global',off:'project',zero:'project',list:'global'};
+    ui.inspectedFiles={a:'project',b:'global',off:'project',zero:'project',list:'global'};
+    ui.paint();
+    assert.match(nodes.get('file-info-a').innerHTML,/data-config="empty-file"/);
+    assert.doesNotMatch(nodes.get('file-info-b').innerHTML,/data-config="empty-file"/);
+    assert.doesNotMatch(nodes.get('file-info-off').innerHTML,/data-config="empty-file"/);
+    assert.doesNotMatch(nodes.get('file-info-zero').innerHTML,/data-config="empty-file"/);
+    assert.doesNotMatch(nodes.get('file-info-list').innerHTML,/data-config="empty-file"/);
+    await click(ui,'empty-file','b','global');
+    assert.equal(ui.hasFieldDraft('b'),false);
+    await click(ui,'empty-file','off','project');
+    assert.equal(ui.hasFieldDraft('off'),false);
+    await click(ui,'empty-file','a','project');
+    assert.deepEqual(ui.payload().files.project.a,{op:'set',value:''});
+  } finally {
+    globalThis.document.getElementById=prevGet;
+    globalThis.document.querySelector=prevQs;
+  }
+});
