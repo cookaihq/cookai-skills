@@ -23,11 +23,17 @@ def _contract_profile(version: str) -> str | None:
         return "local-transcription"
     if major == 7:
         return "local-transcription-v7"
+    if major == 8:
+        return "local-transcription-v8"
     return None
 
 
 def _is_modern(profile: str | None) -> bool:
-    return profile in {"local-transcription", "local-transcription-v7"}
+    return profile in {"local-transcription", "local-transcription-v7", "local-transcription-v8"}
+
+
+def _uses_delivery_check(profile: str | None) -> bool:
+    return profile in {"local-transcription-v7", "local-transcription-v8"}
 
 
 def _inside(path_value: str, root: Path) -> Path:
@@ -78,14 +84,22 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
     entry = root / "scripts" / ("aihub.ps1" if os.name == "nt" else "aihub.mjs")
     if not entry.is_file():
         return local_failure("aihub_dependency_unavailable", installed=False, configured=False)
-    if provider.get("plugin_dir") and provider["plugin_dir"] != str(root) and provider.get("run_record"):
+    if provider.get("run_record") and (
+        (provider.get("plugin_dir") and provider["plugin_dir"] != str(root))
+        or (provider.get("version") and provider["version"] != version)
+    ):
         previous_version = str(provider.get("version", ""))
-        compatible_replacement = (_is_modern(profile) and _contract_profile(previous_version) == profile
-                                  and tuple(map(int, version.split("."))) >= tuple(map(int, previous_version.split("."))))
-        # Host updates install into a new versioned directory. An explicit
-        # reviewed same-contract replacement continues the saved run; cross-contract
-        # replacements and downgrades still require restoring its dependency.
-        if not options.get("aihub_plugin_dir") or not compatible_replacement:
+        compatible_replacement = (
+            _is_modern(profile)
+            and _contract_profile(previous_version) == profile
+            and tuple(map(int, version.split("."))) >= tuple(map(int, previous_version.split(".")))
+        )
+        # Host updates install into a new versioned directory (or update an unversioned
+        # checkout in place). A changed directory requires an explicit --aihub-plugin-dir;
+        # either case only continues the saved run within the same reviewed modern contract
+        # at the same or a newer version, rejecting cross-contract changes and downgrades.
+        dir_changed = bool(provider.get("plugin_dir") and provider["plugin_dir"] != str(root))
+        if (dir_changed and not options.get("aihub_plugin_dir")) or not compatible_replacement:
             return {"action": "restore_aihub_dependency"}
     provider.update(plugin_dir=str(root), version=version)
     manifest.setdefault("dependencies", {})["aihub-audio"] = {"version": version, "source": str(root)}
@@ -159,7 +173,7 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
                         "dependency_receipt": str(receipt)}
         audio_input = str(audio_path.resolve())
         if legacy_upload:
-            # Retain an already attempted 1.x upload when loading 6.5/6.6/7.x too. Never
+            # Retain an already attempted 1.x upload when loading 6.5/6.6/7.x/8.x too. Never
             # bypass a missing/uncertain upload receipt by starting a local run.
             upload_input = task / ".state" / "aihub-upload.json"
             state.atomic_write_json(upload_input, {"path": str(audio_path), "file_name": audio_path.name})
@@ -178,7 +192,7 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
             "inputs": {"audios": [audio_input]},
             "original_request": provider["original_request"],
         }
-        if profile != "local-transcription-v7":
+        if not _uses_delivery_check(profile):
             request["review_requirements"] = [{"id": "transcription", "text": "Transcribe all audio faithfully with actual timestamps; preserve original language and speakers. Do not summarize or translate.", "priority": "required"}]
         state.atomic_write_json(request_path, request)
         planned = external.execute(command("plan", "--request-file", str(request_path)), cwd=cwd, timeout=30)
@@ -223,7 +237,7 @@ def advance(task: Path, manifest: dict, private: dict, *, audio_path: Path, **op
         return {"action": "confirm_aihub_audio", **details}
     if status != "delivered":
         return {"action": "continue_aihub_audio", **details}
-    if profile == "local-transcription-v7":
+    if _uses_delivery_check(profile):
         delivery_check = value.get("delivery_check") or {}
         if delivery_check.get("status"):
             provider["delivery_check_status"] = delivery_check["status"]

@@ -16,4 +16,8 @@ def test_version_is_consistent():
     description_version = re.search(
         r"^description:\s*v([^｜]+)｜", skill_text, re.MULTILINE
     ).group(1)
-    assert __version__ == pyproject_version == frontmatter_version == description_version
+    openai_yaml = (skill_dir / "agents/openai.yaml").read_text(encoding="utf-8")
+    short_description_version = re.search(
+        r'^\s*short_description:\s*"v([^｜]+)｜', openai_yaml, re.MULTILINE
+    ).group(1)
+    assert __version__ == pyproject_version == frontmatter_version == description_version == short_description_version

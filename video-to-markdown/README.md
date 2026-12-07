@@ -73,7 +73,7 @@ Key 输入留空会保留已保存值，输入替换值后再清空也会取消�
 
 有现成 SRT、VTT 或带起止时间的文字稿时直接使用，不上传音频。没有字幕时，按以下顺序先做本机就绪检查：
 
-1. **优先检测 `aihub-studio`**：已安装且配置通过时直接使用 AIhub Audio（同时支持 AIhub Studio `7.x` 无外部结果检查合同与 `6.5/6.6`、`1.x` 兼容合同）。
+1. **优先检测 `aihub-studio`**：已安装且配置通过时直接使用 AIhub Audio（同时支持 AIhub Studio `8.x` V3 契约、`7.x` 契约与 `6.5/6.6`、`1.x` 兼容契约；`8.x` 与 `7.x` 使用纯本地确定性交付校验，无外部结果检查）。
 2. **其次检测 `lark-cli`**：若 `aihub-studio` 未安装或未正确配置，检查本机是否已安装 `lark-cli >=1.0.98,<2` 且已有已登录的飞书账号；就绪时自动使用飞书妙记。
 3. **两者都未安装并正确配置时，先让你选择**：默认推荐提供 AIhubmax 的 API Key（已装 `aihub-studio` 则直接打开配置中心填 Key，未装则引导安装 `aihub-studio` 并配置 Key）；也可以选择改用飞书妙记，或选择其他语音转文字方式。
 4. **选择其他方式会记录到当前项目 `AGENTS.md`**：自动在当前项目根目录新建或更新 `AGENTS.md` 中的语音转文字方式说明（绝不写入 API Key / 密钥），同项目后续任务直接沿用；按选定方式生成带时间戳的字幕/文稿后交给 `video-to-markdown` 继续整理即可。
@@ -83,6 +83,8 @@ Key 输入留空会保留已保存值，输入替换值后再清空也会取消�
 | 提供 AIhubmax API Key（默认推荐） | 通过 AIhub Studio 的 AIhub Audio 执行转写，由 `aihub-studio` 管理凭证与大文件分段。 |
 | 飞书妙记 | 安装官方 Lark CLI，选择飞书账号并由本人完成登录授权；需要云盘上传、妙记创建和导出权限及可用额度。 |
 | 其他语音转文字方式 | 使用你指定的外部 ASR 服务、工具或字幕流程生成带时间戳文稿并接入；选择后直接记录到当前项目的 `AGENTS.md`。 |
+
+4.10.0 已通过 Windows 原生 Codex 0.174.0 工作区沙箱实测验收（会话 `01a250aa-7c45-7e41-82fb-8e08dcab036f`：发现 `4.10.0` 的 `SKILL.md` 与 `agents/openai.yaml`，对接本机已安装 `aihub-studio 8.1.3` 完成 V3 离线转写与 `delivery_check_status: matched`、最小文档交付 `validate` / `finalize --keep-name` / `resume` 均达 `stage: complete`，以及 `query-recovery` 复测仅 1 次上传与 1 次提交、0 次 `/e/v1/` 或 `/llm/` 请求；全量 Python 248 通过、实装 `8.1.3` 四场景离线 CLI 全通过）；按 2026-12-02 规则不使用 WorkBuddy 测试，**macOS 待验**，未调用真实云端转写。
 
 4.9.0 已通过 Windows 原生 Codex 0.172.0 工作区沙箱实测验收（含双重预检缺失进入 `choose_asr_method`、`other` 写入项目 `AGENTS.md` 与密钥拦截、`--subtitle` 续跑、同项目复用 `use_project_asr_method`，以及对接 `aihub-studio 7.0.0` 的 `local-transcription-v7` 离线联调与 `delivery_check_status: matched`、0 次 `/llm/` 请求）；按 2026-12-02 规则不使用 WorkBuddy 测试，**macOS 待验**，未调用真实云端转写。
 
@@ -102,13 +104,13 @@ AIhub Audio 缺失、缺配置或开始任务前检查失败时，会说明原�
 | Windows 原生 | 例如 `C:\Users\你的用户名\.config\video-to-markdown\.env`，按实际 Python 用户目录定位 |
 | WSL | WSL 用户自己的 `~/.config/video-to-markdown/.env`，不自动读取 Windows 那一份 |
 
-AIhub Audio 独立读取自己的配置，具体来源由已安装版本的配置检查说明。当前 AIhub Studio 6.5/6.6 优先读取环境变量，再读取工作文件夹的 `.env.local.aihub-studio`、`.env.aihub-studio`、`.env.local`、`.env`，再按其配置规则补齐个人全局来源；旧 Skill 后缀的项目文件不属于这套规则。Video 始终保留原工作文件夹，不替 AIhub 搬动或复制配置。Plugin 全局读取默认启用；Windows 与 WSL 使用各自用户目录。对话中说“这次禁用全局配置”可同时关闭两者的全局业务读取。
+AIhub Audio 独立读取自己的配置，具体来源由已安装版本的配置检查说明。AIhub Studio（`6.5/6.6`、`7.x`、`8.x`）优先读取环境变量，再读取工作文件夹的 `.env.local.aihub-studio`、`.env.aihub-studio`、`.env.local`、`.env`，再按其配置规则补齐个人全局来源；旧 Skill 后缀的项目文件不属于这套规则。Video 始终保留原工作文件夹，不替 AIhub 搬动或复制配置。Plugin 全局读取默认启用；Windows 与 WSL 使用各自用户目录。对话中说“这次禁用全局配置”可同时关闭两者的全局业务读取。
 
-已核对 AIhub Studio 6.5.x（从 6.5.1）及 6.6.x／Audio 6.5.0 的公开转写流程；6.7+、7.x 需要另行审阅。完整音频直接交给它处理，结果检查和模型切换确认继续由 AIhub Audio 管理；原 1.x 调用仍保留。若报告 ffprobe 拒绝访问，Agent 会先核对实际进程和原始错误，不直接认定缺少 FFmpeg，也不会放宽沙箱或目录权限。
+已核对 AIhub Studio `8.x`（V3 统一任务协议与本地交付校验）、`7.x`（本地交付校验）、`6.5.x`（从 6.5.1）及 `6.6.x` 的公开转写流程，保留原 `1.3+` 调用；`6.7+` 与 `9.x+` 需要另行审阅契约。完整音频直接交给它处理，模型选择与切换确认由 AIhub Audio 管理（`8.x` 与 `7.x` 采用本地确定性交付校验，`6.5/6.6` 与 `1.x` 保留原结果检查流程）。若报告 ffprobe 拒绝访问，Agent 会先核对实际进程和原始错误，不直接认定缺少 FFmpeg，也不会放宽沙箱或目录权限。
 
 已有 schema-4 任务使用原任务目录恢复，保留同一任务 ID 和创建时的版本记录。若外层业务工具冻结了转换器版本，须由该工具完成公开版本接入，不能靠手改任务记录绕过检查。
 
-AIhub Studio 6.5/6.6 的安装位置变更后，可以说：“用已安装的新 AIhub 版本继续这个任务，保留原转写和待确认事项。”Agent 会明确指定已审阅契约内的相同或更高版本，从原运行继续；不允许降级替换。
+AIhub Studio 在同一契约族内（如 `8.0.0` → `8.1.3`、`7.0.0` → `7.0.1` 或 `6.5.3` → `6.6.0`）升级导致安装目录变化后，可以说：“用已安装的新 AIhub 版本继续这个任务，保留原转写和待确认事项。”Agent 会明确指定同契约族内的相同或更高版本继续原运行；跨主版本契约（如进行中的 `7.x` 任务切到 `8.x`，因 `8.x` 已退役旧 `/e/v1` 运行记录）或降级替换会提示恢复原版本依赖，不会静默重提计费任务。
 
 已交付转写需要换检查凭证时，可以说：“使用我明确选择的新凭证检查这份已交付转写，按 AIhub Audio 的公开恢复流程保留原 ASR 和历史，不重新转写。”Studio 6.6.0 的 `review-recover` 先离线验证授权；只有明确要求新检查且旧检查已结束时才用 `review --recheck`，这可能产生检查费用。正在检查时查询同一检查；检查不匹配、无法判断或不可用时仍暂停在检查步骤。之后从原 Video 任务目录恢复，具体流程见 [转写恢复](references/transcription.md#delivered-transcription-with-a-new-review-credential)。
 
