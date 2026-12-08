@@ -161,3 +161,94 @@ test('empty-file button and action respect allow_empty and field types',async()=
     globalThis.document.querySelector=prevQs;
   }
 });
+
+test('unset empty field retargets locally across scopes and writable files without empty switch errors',async()=>{
+  const requests=[];
+  const state=snapshot();
+  state.layers=[
+    {id:'project_local',scope:'project',name:'项目 · .env.local.demo',scope_label:'仅当前项目共用',path:'/project/.env.local.demo',readonly:false,exists:false},
+    {id:'project_shared',scope:'project',name:'项目 · .env.local',scope_label:'当前项目同名字段共用',path:'/project/.env.local',readonly:false,exists:true},
+    {id:'project_env',scope:'project',name:'项目 · .env',scope_label:'项目共享配置',path:'/project/.env',readonly:false,exists:true},
+    {id:'global',scope:'global',name:'全局 · .env',scope_label:'多个项目共用',path:'/global/.env',readonly:false,exists:false},
+  ];
+  state.default_targets={project:'project_local',global:'global'};
+  state.fields=[{
+    id:'api_key',config_key:'DEMO_API_KEY',label:'API Key',type:'text',sensitive:true,required:true,
+    targets:['project_local','project_shared','global'],edit_revision:'k-1',
+    effective:{value:'',source:null,empty:true,status:'missing',configured:false,mask:'未填写'},
+    rows:state.layers.map(l=>({layer:l.id,present:false,status:'missing',value:null,configured:false,mask:'未填写'})),
+  }];
+  const ui=new Configuration({root:{addEventListener(){},querySelectorAll(){return[];}},api:async(p,r)=>{requests.push([p,r]);return{config:state};},render(){},reload(){},toast(){}});
+  ui.paint=()=>{};ui.rerender=()=>{};ui.queuePreview=function(){this.invalidate();};
+  ui.set(state);
+  assert.equal(ui.fieldTarget('api_key'),'global');
+  assert.match(ui.fieldHTML(ui.field('api_key')),/默认保存位置 · /);
+
+  // Click left project scope block on unset empty field: retargets locally with zero API calls.
+  await ui.onClick({target:{closest:()=>({dataset:{config:'inspect-scope',id:'api_key',scope:'project'}})}});
+  assert.equal(requests.length,0);
+  assert.equal(ui.fieldTarget('api_key'),'project_local');
+  assert.equal(ui.inspectedScopes.api_key,'project');
+  assert.equal(ui.inspectedFiles.api_key,'project_local');
+  assert.equal(ui.count(),0);
+  assert.equal(ui.error,'');
+  assert.match(ui.fieldHTML(ui.field('api_key')),/is-default/);
+  assert.match(ui.fieldHTML(ui.field('api_key')),/已选保存位置 · /);
+
+  // Clicking another writable file updates fieldTarget locally; unwritable .env inspects only.
+  await click(ui,'inspect-file','api_key','project_shared');
+  assert.equal(ui.fieldTarget('api_key'),'project_shared');
+  assert.equal(requests.length,0);
+  await click(ui,'inspect-file','api_key','project_env');
+  assert.equal(ui.fieldTarget('api_key'),'project_shared');
+  assert.equal(ui.inspectedFiles.api_key,'project_env');
+  assert.equal(requests.length,0);
+
+  // Switching to global then back to project resolves to a writable project target even after inspecting unwritable .env.
+  await ui.onClick({target:{closest:()=>({dataset:{config:'inspect-scope',id:'api_key',scope:'global'}})}});
+  assert.equal(ui.fieldTarget('api_key'),'global');
+  assert.match(ui.fieldHTML(ui.field('api_key')),/默认保存位置 · /);
+  await ui.onClick({target:{closest:()=>({dataset:{config:'inspect-scope',id:'api_key',scope:'project'}})}});
+  assert.equal(ui.fieldTarget('api_key'),'project_local');
+
+  // Typing after retarget stages directly into project_local; incremental reload preserves retarget.
+  const next=structuredClone(state);next.revision='r2';
+  ui.set(next);
+  assert.equal(ui.fieldTarget('api_key'),'project_local');
+  ui.stage('api_key',{op:'set',value:'sk-synth-1'},'sk-synth-1');
+  assert.deepEqual(ui.payload().files,{project_local:{api_key:{op:'set',value:'sk-synth-1'}}});
+  assert.deepEqual(ui.payload().switches,{});
+});
+
+test('unset field draft retargeting, clearing stale switchIntents, and blocking fileEdits or error rows',async()=>{
+  const requests=[];
+  const ui=fixture(async(path,request)=>{requests.push([path,request]);return{config:snapshot()};});
+  // Type draft into default global, retarget to project, then clear input back to empty.
+  ui.stage('empty',{op:'set',value:'draft-val'},'draft-val');
+  assert.equal(ui.payload().files.global.empty.value,'draft-val');
+  await ui.onClick({target:{closest:()=>({dataset:{config:'inspect-scope',id:'empty',scope:'project'}})}});
+  assert.equal(ui.fieldTarget('empty'),'project');
+  assert.equal(ui.payload().files.project.empty.value,'draft-val');
+  assert.deepEqual(ui.payload().switches,{});
+  assert.equal(requests.length,0);
+
+  // Even if a stale switchIntent existed on an unset empty field, clearing input back to '' deletes it.
+  ui.switchIntents.empty={target:'project',mode:'input',choose_content:true};
+  ui.stage('empty',{op:'set',value:''},'');
+  assert.equal(ui.count(),0);
+  assert.equal(ui.switchIntents.empty,undefined);
+  assert.equal(ui.fieldTarget('empty'),'project');
+
+  // Explicit fileEdits on an unset field must still go through requestSwitch, not retargetField.
+  ui.fileEdits={project:new Set(['empty'])};
+  assert.equal(ui.isUnsetField(ui.field('empty')),false);
+  await ui.onClick({target:{closest:()=>({dataset:{config:'inspect-scope',id:'empty',scope:'global'}})}});
+  assert.equal(requests.length,1);
+  assert.equal(requests[0][0],'/api/preview');
+
+  // An error row on an unset field must also go through requestSwitch.
+  const errState=snapshot();
+  errState.fields.find(f=>f.id==='empty').rows[0].status='error';
+  const uiErr=fixture();uiErr.set(errState);
+  assert.equal(uiErr.isUnsetField(uiErr.field('empty')),false);
+});

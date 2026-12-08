@@ -156,6 +156,11 @@ class ScopePlanner:
                 plan.update(state='blocked', message=errors[-1])
             if plan['state'] == 'blocked':
                 continue
+            if not edits and value is None and not has_target:
+                message = '请先填写有效内容，空值保存后不会在该位置生效。'
+                plan.update(state='blocked', message=message)
+                errors.append(message)
+                continue
             for changes in files.values():
                 changes.pop(key, None)
             if not has_target or not self._same(value, row['value']):
@@ -176,13 +181,21 @@ class ScopePlanner:
                 plan['message'] += ' 其他位置已有的设置保留。'
         files = {target: changes for target, changes in files.items() if changes}
         candidate, modifications = self.project(files) if files else (deepcopy(current), {})
+        order = {layer['id']: index for index, layer in enumerate(candidate['layers'])}
         for key, plan in plans.items():
             if plan['state'] != 'ready':
                 continue
             after = next(f for f in candidate['fields'] if f['id'] == key)
-            if after['effective']['source'] != plan['target']:
-                plan.update(state='blocked', message='保存后仍无法使用所选位置，请检查覆盖来源。')
-                errors.append(plan['message'])
+            after_source = after['effective']['source']
+            if after_source != plan['target']:
+                if after['effective'].get('empty') or after_source in (None, 'default'):
+                    message = '请先填写有效内容，空值保存后不会在该位置生效。'
+                elif after_source in order and plan['target'] in order and order[after_source] > order[plan['target']]:
+                    message = '所填内容为空，保存后仍会回退到其他位置，请填写有效内容。'
+                else:
+                    message = '保存后仍无法使用所选位置，请检查覆盖来源。'
+                plan.update(state='blocked', message=message)
+                errors.append(message)
         candidate['validation_errors'] = sorted(set(candidate['validation_errors'] + errors))
         candidate['scope_plans'] = plans
         candidate['unchanged_fields'] = unchanged

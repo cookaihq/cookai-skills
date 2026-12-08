@@ -120,7 +120,61 @@ class ScopeTests(unittest.TestCase):
             self.assertFalse(field['effective']['empty'])
         preview = self.preview(self.request('timeout','project_local','   '))
         self.assertEqual(preview['scope_plans']['timeout']['state'], 'blocked')
+        self.assertEqual(preview['scope_plans']['timeout']['message'], '所填内容为空，保存后仍会回退到其他位置，请填写有效内容。')
         self.assertEqual(self.field(preview,'timeout')['effective']['source'], 'plugin_env')
+
+    def test_blocked_scope_plan_distinguishes_empty_fallback_and_higher_override(self):
+        # 1) Empty switch on an unset field (both None baseline and empty string -> source None / default).
+        for target in ('project_local', 'plugin_env'):
+            data = json.loads(self.store.path(target).read_text(encoding='utf-8'))
+            data.pop('api_key', None)
+            self.write(target, data)
+        for request in (
+            self.request('api_key', 'project_local'),
+            self.request('api_key', 'project_local', ''),
+        ):
+            empty_preview = self.preview(request)
+            self.assertEqual(empty_preview['scope_plans']['api_key']['state'], 'blocked')
+            self.assertEqual(
+                empty_preview['scope_plans']['api_key']['message'],
+                '请先填写有效内容，空值保存后不会在该位置生效。',
+            )
+
+        # 2) Blank input falling back to a lower layer -> lower fallback attribution.
+        lower_preview = self.preview(self.request('timeout', 'project_local', '   '))
+        self.assertEqual(lower_preview['scope_plans']['timeout']['state'], 'blocked')
+        self.assertEqual(
+            lower_preview['scope_plans']['timeout']['message'],
+            '所填内容为空，保存后仍会回退到其他位置，请填写有效内容。',
+        )
+
+        # 3) Blank input falling back to built-in default (no lower file) -> empty value attribution.
+        plugin_data = json.loads(self.store.path('plugin_env').read_text(encoding='utf-8'))
+        plugin_data.pop('timeout', None)
+        self.write('plugin_env', plugin_data)
+        default_preview = self.preview(self.request('timeout', 'project_local', '   '))
+        self.assertEqual(default_preview['scope_plans']['timeout']['state'], 'blocked')
+        self.assertEqual(
+            default_preview['scope_plans']['timeout']['message'],
+            '请先填写有效内容，空值保存后不会在该位置生效。',
+        )
+
+        # 4) Higher layer unexpectedly remaining effective after projection -> override attribution.
+        from skill_ui.scopes import ScopePlanner
+        snap = self.store.snapshot()
+        def fake_higher_project(files):
+            cand = deepcopy(snap)
+            timeout_field = self.field(cand, 'timeout')
+            timeout_field['effective'].update(source='project_skill', value=120, empty=False, status='set')
+            return cand, {}
+        cand, _ = ScopePlanner(snap, self.store.key, fake_higher_project).plan(
+            self.request('timeout', 'project_local', 45), snap['revision']
+        )
+        self.assertEqual(cand['scope_plans']['timeout']['state'], 'blocked')
+        self.assertEqual(
+            cand['scope_plans']['timeout']['message'],
+            '保存后仍无法使用所选位置，请检查覆盖来源。',
+        )
 
     def test_subset_cannot_borrow_unsaved_dependency_and_batch_can(self):
         self.write('project_local', {'retain': False})

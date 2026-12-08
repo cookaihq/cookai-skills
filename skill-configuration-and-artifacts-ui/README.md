@@ -1,5 +1,7 @@
 # Skill 配置与产物 UI
 
+**3.0.2** 修复未填写的空字段点击“项目／全局”范围块或可写文件时误发空 `switches` 预览而被阻断的问题（无生效来源空字段改由前端本地改选草稿目标并展开详情，标记“已选保存位置”，点击不可写文件仍只查看详情），补充 `stage()` 清空输入时清理残留空 `switchIntents` 与增量重载保留已选目标的保护，并将后端 `ScopePlanner` `blocked` 报错按空值、低层回退与高层覆盖三类准确归因。Windows 原生单元测试、真机浏览器与隔离 Codex 验收通过；macOS 待验。
+
 **3.0.1** 修复非 `localhost` HTTP `--public-origin` 下 `crypto.randomUUID()` 缺失导致保存锁死 `uncertain`（改为安全 `getRandomValues` 兜底并在 `writing=true` 前生成），按 `allow_empty` 与字段类型隐藏非空语义字段的“清空内容”按钮，并加固 `public_origin` 校验（拒绝 `:secret@host`、`@host`、空主机、非法端口及尾随 `?`/`#`）。Windows 原生单元测试与 Codex 验收通过；macOS 待验。
 
 **3.0.0** 改为统一保存及逐项结果，普通全局保存不依赖项目可写或仓外 Git。扩展选择器须迁移旧的单项保存调用；保存响应须检查逐项结果，升级时同时核对核心和调用方。

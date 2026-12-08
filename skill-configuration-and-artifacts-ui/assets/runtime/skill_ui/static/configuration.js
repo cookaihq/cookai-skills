@@ -154,7 +154,9 @@ function sourceStrip(f) {
     const writable=this.targets(f).some(l=>l.id===target),plan=this.preview?.scope_plans?.[f.id],intent=this.switchIntents?.[f.id];
     const unresolved=intent?.target===target&&plan?.state==='choice';
     const defaultSelected=!this.layer(f.effective.source)&&f.effective.empty===true&&this.layer(this.fieldTarget(f.id))?.scope===scope;
-    return `<div class="scope-block ${effective?'is-effective':''} ${defaultSelected?'is-default':''} ${selected?'is-open':''}" data-scope="${scope}"><button type="button" id="scope-${esc(f.id)}-${scope}" class="scope-inspect" data-config="inspect-scope" data-id="${esc(f.id)}" data-scope="${scope}" aria-expanded="${selected}" aria-controls="file-info-${esc(f.id)}" ${this.busy||this.uncertain?'disabled':''}><span class="scope-title">${esc(scope==='project'?'项目':scope==='global'?'全局':scope)}${effective?'<span class="scope-effective" role="img" aria-label="当前生效" title="当前生效">✓</span>':''}</span><small>${intent?.target===target?'待保存 · ':defaultSelected?'默认保存位置 · ':''}${esc(this.layer(target)?.scope_label||(scope==='project'?'仅当前项目':'多个项目共用'))}</small></button></div>`;
+    const selectedPrefix=defaultSelected?(this.fieldTarget(f.id)===this.defaultFieldTarget(f)?'默认保存位置 · ':'已选保存位置 · '):'';
+    const scopeLabel=this.layer(defaultSelected?this.fieldTarget(f.id):target)?.scope_label||(scope==='project'?'仅当前项目':'多个项目共用');
+    return `<div class="scope-block ${effective?'is-effective':''} ${defaultSelected?'is-default':''} ${selected?'is-open':''}" data-scope="${scope}"><button type="button" id="scope-${esc(f.id)}-${scope}" class="scope-inspect" data-config="inspect-scope" data-id="${esc(f.id)}" data-scope="${scope}" aria-expanded="${selected}" aria-controls="file-info-${esc(f.id)}" ${this.busy||this.uncertain?'disabled':''}><span class="scope-title">${esc(scope==='project'?'项目':scope==='global'?'全局':scope)}${effective?'<span class="scope-effective" role="img" aria-label="当前生效" title="当前生效">✓</span>':''}</span><small>${intent?.target===target?'待保存 · ':selectedPrefix}${esc(scopeLabel)}</small></button></div>`;
   }).join('')}</div>`;
 }
 Configuration.prototype.set = function(snapshot) {
@@ -178,6 +180,7 @@ Configuration.prototype.set = function(snapshot) {
     const targets=this.targets(f),old=this.fieldTargets[f.id];
     this.fieldTargets[f.id]=(this.hasFieldDraft(f.id)?targets.find(l=>l.id===old)?.id:null) ||
       targets.find(l=>this.drafts[l.id]?.[f.id])?.id ||
+      (previous&&this.isUnsetField(f)?targets.find(l=>l.id===old)?.id:null) ||
       this.defaultFieldTarget(f);
   }
 };
@@ -186,6 +189,29 @@ Configuration.prototype.defaultFieldTarget = function(f) {
   const targets=this.targets(f);
   return targets.find(l=>l.id===f.effective.source)?.id || targets.find(l=>l.id===this.initialTarget)?.id ||
     targets.find(l=>l.id===this.snapshot.default_targets?.global)?.id || targets[0]?.id || '';
+};
+Configuration.prototype.isUnsetField = function(f) {
+  return !!f && !this.layer(f.effective.source) && f.effective.empty === true &&
+    !f.rows.some(r => ['effective', 'shadowed', 'error'].includes(r.status)) &&
+    !Object.values(this.fileEdits || {}).some(ids => ids?.has(f.id));
+};
+Configuration.prototype.retargetField = function(id, target) {
+  if(this.busy||this.expired||this.uncertain)return false;
+  const f=this.field(id);
+  if(!f||!this.targets(f).some(layer=>layer.id===target))return false;
+  const old=this.fieldTarget(id);
+  let moved=false;
+  for(const collection of [this.drafts,this.inputs,this.errors])if(collection[old]&&id in collection[old]){
+    const value=collection[old][id];delete collection[old][id];(collection[target]??={})[id]=value;moved=true;
+  }
+  const hadIntent=!!this.switchIntents?.[id];
+  this.fieldTargets[id]=target;
+  delete this.switchIntents?.[id];
+  delete this.pendingSwitchRevisions?.[id];
+  delete (this.singleErrors||{})[id];
+  if(moved||hadIntent)this.queuePreview();
+  else if(!Object.values(this.errors).some(errors=>Object.keys(errors).length))this.error='';
+  return true;
 };
 Configuration.prototype.scopeTarget = function(f,scope) {
   const files=configurationFiles.call(this,f).filter(l=>l.scope===scope),selected=this.scopeFiles?.[f.id]?.[scope];
@@ -227,7 +253,10 @@ Configuration.prototype.stage = function(id,change,raw) {
   this.fileRemoval=null;
   const target=this.fieldTarget(id),f=this.field(id),explicit=this.fileEdits?.[target]?.has(id);
   const unchanged=!explicit&&change.op==='set'&&(!f.sensitive&&JSON.stringify(change.value)===JSON.stringify(f.effective.value)||f.sensitive&&change.value==='');
-  if(unchanged)delete (this.drafts[target]||{})[id];else (this.drafts[target]??={})[id]=change;
+  if(unchanged){
+    delete (this.drafts[target]||{})[id];
+    if(!this.layer(f.effective.source)&&f.effective.empty===true)delete (this.switchIntents||{})[id];
+  } else (this.drafts[target]??={})[id]=change;
   if(raw!==undefined)(this.inputs[target]??={})[id]=raw;
   else delete (this.inputs[target]||{})[id];
   if(this.switchIntents?.[id]){delete this.switchIntents[id].choice;delete this.switchIntents[id].choice_token;delete this.switchIntents[id].cleanup_token;}
@@ -397,22 +426,31 @@ Configuration.prototype.onClick = async function(event) {
       this.inspectionGeneration=(this.inspectionGeneration||0)+1;
     }
     else {
-      const target=this.scopeTarget(this.field(id),scope);
-      try{if(target!==this.fieldTarget(id)&&this.targets(this.field(id)).some(layer=>layer.id===target)&&!await this.requestSwitch(id,target))return;}
-      catch(error){this.error=error.message;this.paint();return;}
+      const f=this.field(id);
+      let target=this.scopeTarget(f,scope);
+      if(this.isUnsetField(f)&&!this.targets(f).some(l=>l.id===target)){
+        target=this.targets(f).find(l=>l.id===this.snapshot.default_targets?.[scope])?.id||this.targets(f).find(l=>l.scope===scope)?.id||target;
+      }
+      if(target!==this.fieldTarget(id)&&this.targets(f).some(layer=>layer.id===target)){
+        if(this.isUnsetField(f)){if(!this.retargetField(id,target))return;}
+        else{try{if(!await this.requestSwitch(id,target))return;}catch(error){this.error=error.message;this.paint();return;}}
+      }
       this.selectFieldTarget(id,target);
     }
     this.savedRevealed={};this.rerender();return;
   }
   if(action==='inspect-file') {
-    if(!configurationFiles.call(this,this.field(id)).some(l=>l.id===layer))return;
+    const f=this.field(id);
+    if(!configurationFiles.call(this,f).some(l=>l.id===layer))return;
     const previous=this.inspectedFiles?.[id];
     if(previous!==layer) {
       delete (this.savedRevealed||{})[`${id}:${previous}`];
       this.inspectionGeneration=(this.inspectionGeneration||0)+1;
     }
-    try{if(layer!==this.fieldTarget(id)&&this.targets(this.field(id)).some(target=>target.id===layer)&&!await this.requestSwitch(id,layer))return;}
-    catch(error){this.error=error.message;this.paint();return;}
+    if(layer!==this.fieldTarget(id)&&this.targets(f).some(target=>target.id===layer)){
+      if(this.isUnsetField(f)){if(!this.retargetField(id,layer))return;}
+      else{try{if(!await this.requestSwitch(id,layer))return;}catch(error){this.error=error.message;this.paint();return;}}
+    }
     (this.inspectedFiles??={})[id]=layer;
     this.selectFieldTarget(id,layer);this.rerender();return;
   }
